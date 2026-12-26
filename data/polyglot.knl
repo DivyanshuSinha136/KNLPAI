@@ -1,0 +1,283 @@
+# polyglot.knl -- one flight assistant in eight languages (en es de hi zh ja ar ru): the same intents, entities in every script,
+# language-tagged questions (ask.xx), replies (template.xx) and training pairs (say.xx).  tests/test_poly.kc runs it end to end.
+domain polyglot
+threshold: 0.4
+langs: en, es, de, hi, zh, ja, ar, ru
+
+entity city: Delhi = new delhi, dilli, nueva delhi, दिल्ली, 德里, デリー, دلهي, Дели | Mumbai = bombay, मुंबई, 孟买, ムンバイ, مومباي, Мумбаи | Paris = París, पेरिस, 巴黎, パリ, باريس, Париж, Парижа | London = Londres, लंदन, 伦敦, ロンドン, لندن, Лондон, Лондона | Tokyo = Tokio, टोक्यो, 东京, 東京, طوكيو, Токио | Goa = गोवा, 果阿, ゴア, غوا, Гоа
+
+slot from: city
+slot to: city
+slot date: date
+slot flight_no: text
+
+intent book_flight
+  requires: from, to, date
+  ask.en from: Where will you be flying from?
+  ask.en to: Where would you like to go?
+  ask.en date: What day do you want to travel?
+  ask.es from: ¿Desde dónde vuelas?
+  ask.es to: ¿A dónde quieres ir?
+  ask.es date: ¿Qué día quieres viajar?
+  ask.de from: Von wo fliegen Sie ab?
+  ask.de to: Wohin möchten Sie fliegen?
+  ask.de date: An welchem Tag möchten Sie reisen?
+  ask.hi from: आप कहाँ से उड़ान भरेंगे?
+  ask.hi to: आप कहाँ जाना चाहते हैं?
+  ask.hi date: आप किस दिन यात्रा करना चाहते हैं?
+  ask.zh from: 您从哪里出发？
+  ask.zh to: 您想去哪里？
+  ask.zh date: 您想哪一天出行？
+  ask.ja from: どちらから出発しますか？
+  ask.ja to: どちらへ行きますか？
+  ask.ja date: いつ出発しますか？
+  ask.ar from: من أين ستسافر؟
+  ask.ar to: إلى أين تريد أن تذهب؟
+  ask.ar date: في أي يوم تريد السفر؟
+  ask.ru from: Откуда вы вылетаете?
+  ask.ru to: Куда вы хотите лететь?
+  ask.ru date: В какой день вы хотите лететь?
+  example: book a flight from [Delhi](from) to [Mumbai](to) [tomorrow](date)
+  example: i need a ticket from [London](from) to [Paris](to) on [friday](date)
+  example: fly me to [Tokyo](to) from [Delhi](from) [day after tomorrow](date)
+  example: reserve a seat from [Goa](from) to [London](to) on [5th of march](date)
+  example: i want to travel to [Paris](to) from [Mumbai](from) [next monday](date)
+  example: reserva un vuelo de [Delhi](from) a [Mumbai](to) [mañana](date)
+  example: quiero un billete de [Londres](from) a [París](to) el [viernes](date)
+  example: necesito volar a [Tokio](to) desde [Delhi](from) [pasado mañana](date)
+  example: quiero viajar de [Mumbai](from) a [Londres](to) el [5 de marzo](date)
+  example: reserva un vuelo a [París](to) desde [Goa](from) el [lunes](date)
+  example: buche einen Flug von [Delhi](from) nach [Mumbai](to) [morgen](date)
+  example: ich möchte von [London](from) nach [Paris](to) fliegen am [Freitag](date)
+  example: ich brauche ein Ticket nach [Tokio](to) von [Delhi](from) [übermorgen](date)
+  example: bitte einen Flug von [Mumbai](from) nach [London](to) am [5. März](date)
+  example: ich will nach [Paris](to) von [Goa](from) fliegen [nächsten Montag](date)
+  example: [कल](date) [दिल्ली](from) से [मुंबई](to) की फ्लाइट बुक करो
+  example: मुझे [शुक्रवार](date) को [लंदन](from) से [पेरिस](to) जाना है
+  example: [परसों](date) [दिल्ली](from) से [टोक्यो](to) का टिकट चाहिए
+  example: [मुंबई](from) से [लंदन](to) की फ्लाइट बुक करें [5 मार्च](date) को
+  example: [गोवा](from) से [पेरिस](to) का टिकट बुक करो [अगले सोमवार](date)
+  example: 订一张[明天](date)从[德里](from)到[孟买](to)的机票
+  example: 我想[星期五](date)从[伦敦](from)飞[巴黎](to)
+  example: 帮我订[后天](date)去[东京](to)的机票，从[德里](from)出发
+  example: 预订[3月5日](date)从[孟买](from)到[伦敦](to)的航班
+  example: 我要买[下周一](date)从[果阿](from)到[巴黎](to)的机票
+  example: [明日](date)[デリー](from)から[ムンバイ](to)までの航空券を予約して
+  example: [金曜日](date)に[ロンドン](from)から[パリ](to)へ飛びたい
+  example: [明後日](date)に[デリー](from)から[東京](to)行きのチケットが必要です
+  example: [3月5日](date)に[ムンバイ](from)から[ロンドン](to)へのフライトを予約したい
+  example: [来週の月曜日](date)に[ゴア](from)から[パリ](to)まで飛行機を取りたい
+  example: احجز رحلة من [دلهي](from) إلى [مومباي](to) [غدا](date)
+  example: أريد السفر من [لندن](from) إلى [باريس](to) يوم [الجمعة](date)
+  example: أحتاج تذكرة إلى [طوكيو](to) من [دلهي](from) [بعد غد](date)
+  example: احجز لي رحلة من [مومباي](from) إلى [لندن](to) في [5 مارس](date)
+  example: أريد تذكرة من [غوا](from) إلى [باريس](to) [الاثنين القادم](date)
+  example: забронируй билет из [Дели](from) в [Мумбаи](to) на [завтра](date)
+  example: я хочу лететь из [Лондона](from) в [Париж](to) в [пятницу](date)
+  example: мне нужен билет в [Токио](to) из [Дели](from) на [послезавтра](date)
+  example: забронируйте рейс из [Мумбаи](from) в [Лондон](to) на [5 марта](date)
+  example: нужен билет из [Гоа](from) в [Париж](to) на [следующий понедельник](date)
+
+intent check_status
+  requires: flight_no
+  ask.en flight_no: What is the flight number?
+  ask.es flight_no: ¿Cuál es el número de vuelo?
+  ask.de flight_no: Wie lautet die Flugnummer?
+  ask.hi flight_no: उड़ान संख्या क्या है?
+  ask.zh flight_no: 航班号是多少？
+  ask.ja flight_no: 便名は何ですか？
+  ask.ar flight_no: ما هو رقم الرحلة؟
+  ask.ru flight_no: Какой номер рейса?
+  example: what is the status of flight [AI202](flight_no)
+  example: is flight [6E451](flight_no) on time
+  example: check status for [AI101](flight_no)
+  example: cuál es el estado del vuelo [AI202](flight_no)
+  example: el vuelo [6E451](flight_no) llega a tiempo
+  example: tiene retraso el vuelo [AI101](flight_no)
+  example: estado del vuelo [ai202](flight_no) por favor
+  example: wie ist der Status von Flug [AI202](flight_no)
+  example: ist Flug [UK811](flight_no) pünktlich
+  example: hat Flug [AI101](flight_no) Verspätung
+  example: Status von Flug [ai202](flight_no) bitte
+  example: wann landet Flug [ai101](flight_no)
+  example: ist Flug [ai303](flight_no) pünktlich
+  example: wann landet Flug [6E451](flight_no)
+  example: wo ist Flug [UK811](flight_no) gerade
+  example: फ्लाइट [AI202](flight_no) का स्टेटस बताओ
+  example: क्या फ्लाइट [UK811](flight_no) समय पर है
+  example: फ्लाइट [AI101](flight_no) कब पहुंचेगी
+  example: 航班[AI202](flight_no)的状态是什么
+  example: 航班[UK811](flight_no)准点吗
+  example: 航班[AI101](flight_no)什么时候到
+  example: 请问航班[ai202](flight_no)的状态
+  example: フライト[AI202](flight_no)の状況を教えて
+  example: [UK811](flight_no)便は定刻ですか
+  example: フライト[AI101](flight_no)は遅れていますか
+  example: [AI101](flight_no)便の運航状況を教えてください
+  example: フライト[6E451](flight_no)の到着時刻を知りたい
+  example: ما هي حالة الرحلة [AI202](flight_no)
+  example: هل الرحلة [UK811](flight_no) في موعدها
+  example: متى تصل الرحلة [AI101](flight_no)
+  example: какой статус рейса [AI202](flight_no)
+  example: рейс [UK811](flight_no) вовремя
+  example: рейс [AI101](flight_no) задерживается
+
+intent out_of_scope
+  example: what is the weather like today
+  example: tell me a joke
+  example: who won the cricket match
+  example: qué tiempo hace hoy
+  example: cuéntame un chiste
+  example: dime las noticias de hoy
+  example: quién es el presidente
+  example: cómo se cocina una paella
+  example: pon algo de música
+  example: wie ist das Wetter heute
+  example: erzähl mir einen Witz
+  example: was gibt es Neues in der Welt
+  example: wer ist der Präsident
+  example: wie koche ich Nudeln
+  example: spiel bitte Musik
+  example: आज मौसम कैसा है
+  example: मुझे एक चुटकुला सुनाओ
+  example: आज की खबरें सुनाओ
+  example: प्रधानमंत्री कौन है
+  example: खाना कैसे बनाते हैं
+  example: कोई गाना चलाओ
+  example: 今天天气怎么样
+  example: 给我讲个笑话
+  example: 今天有什么新闻
+  example: 谁是总统
+  example: 怎么做饭
+  example: 放一首音乐
+  example: 今日の天気はどうですか
+  example: 冗談を言って
+  example: 最新のニュースを教えて
+  example: おすすめのレストランを教えてください
+  example: 株価を教えてください
+  example: 料理の作り方を教えて
+  example: 首相は誰ですか
+  example: 音楽を流してください
+  example: كيف الطقس اليوم
+  example: احك لي نكتة
+  example: ما هي أخبار اليوم
+  example: من هو الرئيس
+  example: كيف أطبخ الأرز
+  example: شغل لي موسيقى
+  example: какая сегодня погода
+  example: расскажи анекдот
+  example: расскажи про футбол
+  example: какая погода завтра в москве
+  example: кто сейчас президент
+  example: как приготовить борщ
+  example: какой самый высокий город в мире
+  example: сколько стоит нефть
+
+intent greet
+  example: hello
+  example: hi there
+  example: good morning
+  example: hola
+  example: buenos días
+  example: hallo
+  example: guten Tag
+  example: नमस्ते
+  example: हैलो
+  example: 你好
+  example: 您好
+  example: こんにちは
+  example: おはようございます
+  example: مرحبا
+  example: السلام عليكم
+  example: أهلا وسهلا
+  example: صباح الخير
+  example: مساء الخير
+  example: привет
+  example: здравствуйте
+  example: добрый вечер
+  example: доброе утро
+  example: приветствую
+
+intent thanks
+  example: thanks
+  example: thank you so much
+  example: gracias
+  example: muchas gracias
+  example: danke
+  example: vielen Dank
+  example: धन्यवाद
+  example: शुक्रिया
+  example: 谢谢
+  example: 非常感谢
+  example: ありがとう
+  example: どうもありがとうございます
+  example: شكرا
+  example: شكرا جزيلا
+  example: спасибо
+  example: большое спасибо
+
+act greet
+  template.en: Hello! I can book flights or check a flight status.
+  template.es: ¡Hola! Puedo reservar vuelos o consultar el estado de un vuelo.
+  template.de: Hallo! Ich kann Flüge buchen oder den Status eines Fluges prüfen.
+  template.hi: नमस्ते! मैं फ्लाइट बुक कर सकता हूँ या फ्लाइट का स्टेटस बता सकता हूँ।
+  template.zh: 您好！我可以订机票或查询航班状态。
+  template.ja: こんにちは！航空券の予約と便の状況の確認ができます。
+  template.ar: مرحبا! يمكنني حجز الرحلات أو التحقق من حالة الرحلة.
+  template.ru: Здравствуйте! Я могу забронировать рейс или проверить его статус.
+
+act thanks
+  template.en: You're welcome!
+  template.es: ¡De nada!
+  template.de: Gern geschehen!
+  template.hi: आपका स्वागत है!
+  template.zh: 不客气！
+  template.ja: どういたしまして！
+  template.ar: عفوا!
+  template.ru: Пожалуйста!
+
+act fallback
+  template.en: Sorry, I can only book flights or check a flight status.
+  template.es: Lo siento, solo puedo reservar vuelos o consultar su estado.
+  template.de: Entschuldigung, ich kann nur Flüge buchen oder deren Status prüfen.
+  template.hi: क्षमा करें, मैं केवल फ्लाइट बुक कर सकता हूँ या उसका स्टेटस बता सकता हूँ।
+  template.zh: 抱歉，我只能订机票或查询航班状态。
+  template.ja: 申し訳ありません、航空券の予約と便の状況の確認のみ対応しています。
+  template.ar: عذرا، يمكنني فقط حجز الرحلات أو التحقق من حالتها.
+  template.ru: Извините, я могу только бронировать рейсы и проверять их статус.
+
+act out_of_scope
+  template.en: Sorry, I can only book flights or check a flight status.
+  template.es: Lo siento, solo puedo reservar vuelos o consultar su estado.
+  template.de: Entschuldigung, ich kann nur Flüge buchen oder deren Status prüfen.
+  template.hi: क्षमा करें, मैं केवल फ्लाइट बुक कर सकता हूँ या उसका स्टेटस बता सकता हूँ।
+  template.zh: 抱歉，我只能订机票或查询航班状态。
+  template.ja: 申し訳ありません、航空券の予約と便の状況の確認のみ対応しています。
+  template.ar: عذرا، يمكنني فقط حجز الرحلات أو التحقق من حالتها.
+  template.ru: Извините, я могу только бронировать рейсы и проверять их статус.
+
+act book_flight
+  template.en: Booked! A flight from {from} to {to} on {date}.
+  template.es: ¡Reservado! Un vuelo de {from} a {to} el {date}.
+  template.de: Gebucht! Ein Flug von {from} nach {to} am {date}.
+  template.hi: बुक हो गया! {from} से {to} की फ्लाइट, {date}।
+  template.zh: 已预订！{date}从{from}到{to}的航班。
+  template.ja: 予約しました！{date}、{from}から{to}までのフライトです。
+  template.ar: تم الحجز! رحلة من {from} إلى {to} في {date}.
+  template.ru: Забронировано! Рейс из {from} в {to}, {date}.
+  say.es: from=Delhi, to=Mumbai, date=2026-12-14 => ¡Reservado! Un vuelo de Delhi a Mumbai el lunes, 14 de diciembre.
+  say.es: from=Goa, to=Paris, date=2026-12-18 => ¡Reservado! Un vuelo de Goa a Paris el viernes, 18 de diciembre.
+  say.es: from=London, to=Tokyo, date=2026-12-29 => ¡Reservado! Un vuelo de London a Tokyo el martes, 29 de diciembre.
+  say.de: from=Delhi, to=Mumbai, date=2026-12-14 => Gebucht! Ein Flug von Delhi nach Mumbai am Montag, 14. Dezember.
+  say.de: from=Goa, to=Paris, date=2026-12-18 => Gebucht! Ein Flug von Goa nach Paris am Freitag, 18. Dezember.
+  say.de: from=London, to=Tokyo, date=2026-12-29 => Gebucht! Ein Flug von London nach Tokyo am Dienstag, 29. Dezember.
+
+act check_status
+  template.en: Flight {flight_no:upper} is on time.
+  template.es: El vuelo {flight_no:upper} llega a tiempo.
+  template.de: Flug {flight_no:upper} ist pünktlich.
+  template.hi: फ्लाइट {flight_no:upper} समय पर है।
+  template.zh: 航班{flight_no:upper}准点。
+  template.ja: {flight_no:upper}便は定刻通りです。
+  template.ar: الرحلة {flight_no:upper} في موعدها.
+  template.ru: Рейс {flight_no:upper} вылетает вовремя.

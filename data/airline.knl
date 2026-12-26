@@ -1,0 +1,205 @@
+# airline.knl -- travel.knl plus function mapping (intents call functions, arguments are slots) and retrieval (questions are answered from data/airline_policy.kb).
+domain airline
+threshold: 0.45
+
+entity city: Delhi = new delhi, dilli, delhi | Mumbai = bombay, mumbai | Bangalore = bengaluru, blr | Kolkata = calcutta | Chennai = madras | Goa | Jaipur | Pune | Hyderabad | London | Paris | New York = nyc, newyork | Dubai | Singapore | Tokyo
+entity cabin: economy = coach, eco | business = biz | first = first class
+entity topic: baggage = luggage, bags, bag, suitcase, suitcases, baggage allowance, cabin bag | refund = refunds, money back, reimbursement, cancellation fee | checkin = check in, check-in, checking in, boarding pass | pets = pet, dog, dogs, cat, cats, animal | meals = food, in-flight meal, inflight meal | delay = delays, delayed, compensation | children = child, kids, infant, infants, minors | seats = seat selection, seat choice, legroom
+entity meal: vegetarian = veg, vegan | non-vegetarian = nonveg, non veg | none = no meal
+
+slot from: city
+slot to: city
+slot date: date
+slot time: time
+slot passengers: number
+slot cabin: cabin
+slot meal: meal
+slot budget: money
+slot flight_no: text
+slot email: email
+slot phone: phone
+slot topic: topic
+
+intent book_flight
+  requires: from, to, date
+  optional: passengers, cabin, time, meal, budget, email, phone
+  ask from: Where will you be flying from?
+  ask to: Where would you like to go?
+  ask date: What day do you want to travel?
+  example: book a flight from [Delhi](from) to [Mumbai](to) [tomorrow](date)
+  example: i need a ticket from [Pune](from) to [Goa](to) on [friday](date)
+  example: fly me to [Paris](to) from [London](from) on [5th of march](date)
+  example: book [2](passengers) tickets from [Bangalore](from) to [Chennai](to) [next monday](date)
+  example: i want to travel to [Dubai](to) from [Mumbai](from) on [12/03/2027](date) in [business](cabin) class
+  example: reserve a seat from [Hyderabad](from) to [Kolkata](to) at [6 pm](time) on [saturday](date)
+  example: get me [three](passengers) [economy](cabin) tickets to [Singapore](to) from [Delhi](from) [day after tomorrow](date)
+  example: flight to [Tokyo](to) from [Delhi](from) [march 14](date) for [4](passengers) people under [50000 rupees](budget)
+  example: can you book a flight to [Jaipur](to) from [Pune](from) tonight at [8:30 pm](time)
+  example: book a [business](cabin) ticket from [New York](from) to [London](to) on [2027-01-20](date) with a [vegetarian](meal) meal
+  example: i would like to fly from [Chennai](from) to [Delhi](to) [next friday](date) morning, my email is [a.b@mail.com](email)
+  example: book me on a flight from [Goa](from) to [Mumbai](to) [in 3 days](date) for [two](passengers) adults
+  example: find a flight to [Paris](to) from [Delhi](from) [tomorrow](date), budget [$800](budget)
+  example: [5](passengers) seats from [Kolkata](from) to [Bangalore](to) on [the 21st of december](date)
+  example: i'd like to go from [Mumbai](from) to [Jaipur](to) [this saturday](date) at [9 in the morning](time)
+  example: book flight to [Singapore](to) from [Hyderabad](from) on [march 3rd 2027](date) call me on [+91 98765 43210](phone)
+
+intent check_status
+  requires: flight_no
+  ask flight_no: What is the flight number?
+  example: what is the status of flight [AI202](flight_no)
+  example: is flight [6E451](flight_no) on time
+  example: has flight [UK811](flight_no) been delayed
+  example: check status for [AI101](flight_no)
+  example: track flight [SG123](flight_no) please
+  example: when does [6E2001](flight_no) land
+  example: what about flight [ai202](flight_no) status
+  example: any update on [ai312](flight_no)
+
+intent cancel_booking
+  requires: flight_no
+  ask flight_no: Which booking do you want to cancel? Give me the flight number.
+  example: cancel my booking on flight [AI202](flight_no)
+  example: i want to cancel flight [6E451](flight_no)
+  example: please cancel the ticket for [UK811](flight_no)
+  example: cancel my reservation
+  example: drop my booking [SG123](flight_no)
+
+intent ask_policy
+  optional: topic
+  example: how much [luggage](topic) can i carry
+  example: what is the [refund](topic) policy
+  example: when does [check in](topic) close
+  example: can i bring my [dog](topic) on the flight
+  example: tell me about the [baggage](topic) allowance
+  example: how do i get my [money back](topic)
+  example: what are the rules for [pets](topic)
+  example: is there a free [meal](topic) on board
+  example: when can i [check in](topic) online
+  example: what happens if my flight is [delayed](topic)
+  example: can [children](topic) travel alone
+  example: how do i choose my [seat](topic)
+  example: how many [bags](topic) are free
+  example: what is the policy on [cancellation fee](topic)
+
+intent out_of_scope
+  example: what is the weather like today
+  example: tell me a joke
+  example: who won the cricket match
+  example: what is the meaning of life
+  example: how do i cook pasta
+  example: what time is it in tokyo right now
+  example: play some music
+  example: what is the capital of france
+  example: order me a pizza
+  example: how are you doing
+
+intent greet
+  example: hello
+  example: hi there
+  example: hey
+  example: good morning
+  example: good evening
+  example: namaste
+
+intent thanks
+  example: thanks
+  example: thank you so much
+  example: thanks a lot
+  example: great, thank you
+  example: cheers
+
+intent bye
+  example: bye
+  example: goodbye
+  example: see you later
+  example: that is all, bye
+  example: talk to you soon
+
+act greet
+  template: [Hello|Hi|Hey there]! I can book flights, check a flight status or cancel a booking. How can I help?
+
+act thanks
+  template: [You're welcome|Happy to help|Anytime]!
+
+act bye
+  template: [Goodbye|Bye|See you soon]! Have a great trip.
+
+act fallback
+  template: [Sorry, I didn't get that.|I'm not sure I understood.] I can book flights, check a status or cancel a booking.
+
+act book_flight
+  template: [Done|All set|Booked]! {if passengers}{passengers} {passengers:noun=seat}{else}A seat{end}{if cabin} in {cabin}{end} from {from} to {to} on {date}{if time} at {time}{end}.
+  template: I've booked {if passengers}{passengers} {passengers:noun=ticket}{else}a ticket{end} from {from} to {to} for {date}{if time}, departing at {time}{end}.
+  say: from=Delhi, to=Mumbai, date=2026-12-14 => You're all set: a flight from Delhi to Mumbai on Monday, December 14th.
+  say: from=Pune, to=Goa, date=2026-12-18 => Booked! Your flight from Pune to Goa is on Friday, December 18th.
+  say: from=Chennai, to=Paris, date=2027-01-05 => I have booked your flight from Chennai to Paris on Tuesday, January 5th, 2027.
+  say: from=Kolkata, to=London, date=2026-12-20 => Done! Kolkata to London on Sunday, December 20th is confirmed.
+  say: from=Goa, to=Dubai, date=2026-12-22 => All set. Your trip from Goa to Dubai is booked for Tuesday, December 22nd.
+  say: from=Jaipur, to=Pune, date=2026-12-30 => You're booked from Jaipur to Pune on Wednesday, December 30th.
+  say: from=Mumbai, to=Tokyo, date=2027-02-11 => Your flight from Mumbai to Tokyo on Thursday, February 11th, 2027 is booked.
+  say: from=Delhi, to=Singapore, date=2026-12-15 => Great, I booked Delhi to Singapore for Tuesday, December 15th.
+
+act check_status
+  template: Flight {flight_no:upper} is on time.
+  template: I checked {flight_no:upper}: it is running on schedule.
+
+act cancel_booking
+  template: Your booking on flight {flight_no:upper} has been cancelled.
+
+act out_of_scope
+  template: That is outside what I can do. I can book flights, check a status or cancel a booking.
+
+act ask_more
+  template: Anything else I can do for you?
+
+act policy_answer
+  template: {answer} [Source|From|According to]: {title}.
+  template: {answer} (Source: {title})
+
+act no_answer
+  template: I could not find that in the airline policy. You can ask about baggage, refunds, check-in, pets, meals, delays, children or seats.
+
+act booked
+  template: Booked! Your reference is {ref}: {if passengers}{passengers} {passengers:noun=seat}{else}1 seat{end} in {cabin} from {from} to {to} on {date}. Fare: {fare}.
+
+act status_result
+  template: Flight {flight_no:upper} is {result}.
+
+act cancelled
+  template: Done: {result} (flight {flight_no:upper}).
+
+act confirm_cancel_booking
+  template: Cancel the booking on flight {flight_no:upper}? (yes/no)
+
+act declined
+  template: Okay, I have left everything as it is.
+
+act reset
+  template: Okay, let's start over. How can I help?
+
+act function_error
+  template: Sorry, that did not work: {error}.
+
+function book_flight
+  intent: book_flight
+  args: from, to, date, passengers = 1, cabin = economy
+  returns: ref, fare
+  says: booked
+
+function check_status
+  intent: check_status
+  args: flight_no
+  says: status_result
+
+function cancel_booking
+  intent: cancel_booking
+  args: flight_no
+  confirm: yes
+  says: cancelled
+
+rag
+  intent: ask_policy
+  top: 3
+  min_score: 0.25
+  filter: topic <- topic
+  says: policy_answer

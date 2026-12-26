@@ -1,0 +1,65 @@
+# pizza.knl -- ordering food: a multi-value slot (toppings), numbers, durations, addresses as free text.
+domain pizza
+threshold: 0.45
+
+entity size: small = personal, s | medium = regular, m | large = big, l
+entity topping: pepperoni | mushroom = mushrooms | onion = onions | olives = olive, black olives | paneer | corn | jalapeno = jalapenos | extra cheese = cheese
+entity drink: cola = coke, pepsi | lemonade | water | none
+
+slot size: size
+slot toppings: topping multi
+slot quantity: number
+slot drink: drink
+slot address: text
+slot when: time
+
+intent order_pizza
+  requires: size, toppings
+  optional: quantity, drink, address, when
+  ask size: What size would you like: small, medium or large?
+  ask toppings: Which toppings do you want?
+  example: i want a [large](size) pizza with [pepperoni](toppings) and [mushrooms](toppings)
+  example: order [2](quantity) [medium](size) pizzas with [paneer](toppings)
+  example: get me a [small](size) pizza with [corn](toppings), [onion](toppings) and [olives](toppings)
+  example: one [large](size) pizza with [extra cheese](toppings) and a [cola](drink)
+  example: can i have [three](quantity) [small](size) pizzas with [jalapeno](toppings) at [8 pm](when)
+  example: a [medium](size) [pepperoni](toppings) pizza please, deliver to [221 baker street](address)
+  example: i would like [4](quantity) [large](size) pizzas with [mushroom](toppings) and [paneer](toppings) and a [lemonade](drink)
+  example: order a [large](size) pizza with [onion](toppings) and [olives](toppings) for [7:30 pm](when)
+  example: [two](quantity) [medium](size) pizzas, [corn](toppings) and [jalapeno](toppings), with [water](drink)
+  example: send a [small](size) pizza with [pepperoni](toppings) to [12 park avenue](address)
+
+intent track_order
+  example: where is my pizza
+  example: how long will my order take
+  example: track my order
+  example: has my pizza left yet
+  example: when will my food arrive
+
+intent out_of_scope
+  example: what is the weather today
+  example: tell me a joke
+  example: book me a flight
+  example: who is the prime minister
+  example: play some music
+
+intent greet
+  example: hello
+  example: hi there
+  example: good evening
+  example: hey
+
+act greet
+  template: Hello! What can I get you?
+
+act fallback
+  template: Sorry, I can only take pizza orders or track one.
+
+act out_of_scope
+  template: Sorry, I can only take pizza orders or track one.
+
+act track_order
+  template: Your order is on the way and should arrive in about 20 minutes.
+
+act order_pizza
+  template: One moment: {if quantity}{quantity} {size} {quantity:noun=pizza}{else}one {size} pizza{end}{if toppings} with {toppings}{end}{if drink} and {drink}{end}{if address}, delivered to {address}{end}{if when}, at {when}{end}.
