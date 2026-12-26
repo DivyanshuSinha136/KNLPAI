@@ -1,0 +1,348 @@
+// domain.kc -- the domain: slots, entity types with synonyms, intents with annotated examples, and dialogue acts with templates.
+// A domain is written in a small text format (.knl) that kn_domain_parse reads:
+//
+//   domain travel
+//   threshold: 0.45                          # below this intent confidence the utterance is out of scope
+//   langs: en, hi, zh                        # the languages the replies come in (the first is the default); omit for all eight
+//   template.hi: ...  say.zh: ...  ask.es slot: ...   # language-tagged wording; untagged lines are used for every language
+//   entity city: delhi = new delhi, dilli | mumbai = bombay | goa      # canonical = synonyms ; entries separated by |
+//   slot from: city                          # types: text number ordinal money percent time date duration email url phone <entity>
+//   slot toppings: topping multi             # "multi": the slot may be filled more than once
+//   intent book_flight
+//     requires: from, to
+//     optional: date
+//     ask from: Where are you flying from?    # the question the dialogue manager asks for this slot in this intent
+//     example: book a flight from [Delhi](from) to [Mumbai](to) [tomorrow](date)
+//   act book_flight                            # the response for the intent of the same name (acts can have any name)
+//     template: Booked: {from} to {to}{if date} on {date}{end}.
+//     say: from=Delhi, to=Goa => You are all set for Delhi to Goa.      # a training pair for the learned generator
+//
+//   function search_flights                    # function mapping: an intent calls a function, the arguments are slots
+//     intent: book_flight
+//     args: from, to, date, passengers = 1, note?, origin <- from      # name | name? (optional) | name = default | arg <- slot
+//     returns: ref, fare                        # values the handler adds with kn_args_out, usable as {ref} {fare} in the reply
+//     confirm: yes                              # ask yes/no before calling (act confirm_<intent>, or: confirm: my_act)
+//     says: flights_found                       # the act that says the result ({result} and anything the function adds)
+//   rag                                         # retrieval: an intent answers from a knowledge base
+//     intent: ask_policy
+//     top: 3
+//     min_score: 0.25                           # weakest retrieval score that still answers
+//     min_coverage: 0.35                        # share of the question's content the answer must contain (0.75 when no slot confirms the topic)
+//     filter: topic <- topic                    # document metadata key <- slot
+//     says: policy_answer
+//
+// Author: Divyanshu Sinha (MIT License)
+import "ent.kc";
+
+struct KnSlot { name: *u8, kind: int, multi: int, prompt: *u8 }
+struct KnEType { name: *u8, kind: int }
+struct KnExample { text: *u8, nsp: int, sp_lo: *int, sp_hi: *int, sp_slot: *int, intent: int, skip: int }
+struct KnIntent { name: *u8, req: *KnVec, opt: *KnVec, ex: *KnVec, ask_slot: *KnVec, ask_text: *KnVec, ask_lang: *KnVec }
+struct KnSay { names: *KnVec, vals: *KnVec, text: *u8, lang: int }
+struct KnAct { name: *u8, tpl: *KnVec, says: *KnVec, tpl_lang: *KnVec }
+/// a function bound to an intent.  Argument i is called argname[i], takes its value from slot argslot[i]; argdef[i] is its default (or null);
+/// argreq[i] = 1 when the argument has to be filled before the function can be called.
+struct KnFunc { name: *u8, intent: int, argname: *KnVec, argslot: *KnVec, argdef: *KnVec, argreq: *KnVec, says: *u8, outs: *KnVec, confirm: *u8 }
+/// retrieval bound to an intent: how many chunks to read, the weakest score that still counts as an answer, metadata filters from slots
+struct KnRag { intent: int, top: int, min_score: float, min_cov: float, says: *u8, fkey: *KnVec, fslot: *KnVec }
+struct KnDomain { name: *u8, slots: *KnVec, etypes: *KnVec, intents: *KnVec, acts: *KnVec, gaz: *KnGaz, src: *u8, threshold: float, funcs: *KnVec, rags: *KnVec, langs: int, deflang: int }
+
+fn kn_dom_slot(d: *KnDomain, i: int) -> *KnSlot { return d->slots->p[i] as *KnSlot; }
+fn kn_dom_intent(d: *KnDomain, i: int) -> *KnIntent { return d->intents->p[i] as *KnIntent; }
+fn kn_dom_act(d: *KnDomain, i: int) -> *KnAct { return d->acts->p[i] as *KnAct; }
+fn kn_dom_etype(d: *KnDomain, i: int) -> *KnEType { return d->etypes->p[i] as *KnEType; }
+fn kn_dom_example(it: *KnIntent, i: int) -> *KnExample { return it->ex->p[i] as *KnExample; }
+fn kn_slot_index(d: *KnDomain, name: *u8) -> int { for (i in 0..d->slots->len) { if (kn_eq(kn_dom_slot(d, i)->name, name)) { return i; } } return -1; }
+fn kn_intent_index(d: *KnDomain, name: *u8) -> int { for (i in 0..d->intents->len) { if (kn_eq(kn_dom_intent(d, i)->name, name)) { return i; } } return -1; }
+fn kn_act_index(d: *KnDomain, name: *u8) -> int { for (i in 0..d->acts->len) { if (kn_eq(kn_dom_act(d, i)->name, name)) { return i; } } return -1; }
+fn kn_etype_index(d: *KnDomain, name: *u8) -> int { for (i in 0..d->etypes->len) { if (kn_eq(kn_dom_etype(d, i)->name, name)) { return i; } } return -1; }
+/// is the slot allowed for the intent (required or optional)?
+fn kn_intent_allows(it: *KnIntent, slot: int) -> bool {
+    for (i in 0..it->req->len) { if (it->req->p[i] == slot) { return true; } }
+    for (i in 0..it->opt->len) { if (it->opt->p[i] == slot) { return true; } }
+    return false;
+}
+/// the question that asks for `slot` in this intent (null when none was written)
+fn kn_intent_prompt(it: *KnIntent, slot: int) -> *u8 {
+    var neutral: *u8 = null;
+    for (i in 0..it->ask_slot->len) {
+        if (it->ask_slot->p[i] != slot) { continue; }
+        let l = it->ask_lang->p[i];
+        if (l == kn_cur_lang) { return kn_vec_str(it->ask_text, i); }
+        if (l < 0 && neutral == null) { neutral = kn_vec_str(it->ask_text, i); }
+    }
+    return neutral;
+}
+fn kn_intent_requires(it: *KnIntent, slot: int) -> bool { for (i in 0..it->req->len) { if (it->req->p[i] == slot) { return true; } } return false; }
+
+fn kn_dom_func(d: *KnDomain, i: int) -> *KnFunc { return d->funcs->p[i] as *KnFunc; }
+fn kn_dom_rag(d: *KnDomain, i: int) -> *KnRag { return d->rags->p[i] as *KnRag; }
+/// the function bound to an intent (index) or -1
+fn kn_func_for_intent(d: *KnDomain, intent: int) -> int { for (i in 0..d->funcs->len) { if (kn_dom_func(d, i)->intent == intent) { return i; } } return -1; }
+fn kn_rag_for_intent(d: *KnDomain, intent: int) -> int { for (i in 0..d->rags->len) { if (kn_dom_rag(d, i)->intent == intent) { return i; } } return -1; }
+fn kn_func_index(d: *KnDomain, name: *u8) -> int { for (i in 0..d->funcs->len) { if (kn_eq(kn_dom_func(d, i)->name, name)) { return i; } } return -1; }
+
+fn kn_dom_new(name: *u8) -> *KnDomain {
+    let d = kn_alloc(sizeof(KnDomain)) as *KnDomain;
+    d->name = kn_dup(name); d->slots = kn_vec_new(); d->etypes = kn_vec_new(); d->intents = kn_vec_new(); d->acts = kn_vec_new(); d->gaz = kn_gaz_new(); d->threshold = 0.4; d->funcs = kn_vec_new(); d->rags = kn_vec_new(); d->langs = 255; d->deflang = 0;
+    return d;
+}
+
+/// "book [Delhi](from) now" -> text "book Delhi now" and the spans.  Returns null when an annotation is malformed or names an unknown slot.
+fn kn_parse_example(d: *KnDomain, line: *u8, intent: int, lineno: int) -> *KnExample {
+    let ex = kn_alloc(sizeof(KnExample)) as *KnExample; ex->intent = intent;
+    let n = strlen(line); let sb = kn_sb_new();
+    let lo = kn_vec_new(); let hi = kn_vec_new(); let sl = kn_vec_new();
+    var i = 0;
+    while (i < n) {
+        if (line[i] == '[') {
+            var j = i + 1; while (j < n && line[j] != ']') { j++; }
+            if (j + 1 < n && line[j + 1] == '(') {
+                var k = j + 2; while (k < n && line[k] != ')') { k++; }
+                if (k >= n) { kn_set_error(sprintf("line %d: unterminated (slot) in example", lineno)); return null; }
+                let slotname = kn_trim(kn_dupn(line + j + 2, k - j - 2));
+                let si = kn_slot_index(d, slotname);
+                if (si < 0) { kn_set_error(sprintf("line %d: unknown slot '%s' in example", lineno, slotname)); return null; }
+                kn_vec_push(lo, sb->len); kn_sb_n(sb, line + i + 1, j - i - 1); kn_vec_push(hi, sb->len); kn_vec_push(sl, si);
+                i = k + 1; continue;
+            }
+        }
+        kn_sb_c(sb, line[i]); i++;
+    }
+    ex->nsp = lo->len;
+    ex->sp_lo = lo->p; ex->sp_hi = hi->p; ex->sp_slot = sl->p;
+    ex->text = kn_sb_take(sb);
+    return ex;
+}
+
+fn kn_parse_entity(d: *KnDomain, name: *u8, body: *u8, lineno: int) -> bool {
+    var ei = kn_etype_index(d, name);
+    if (ei < 0) {
+        let e = kn_alloc(sizeof(KnEType)) as *KnEType; e->name = kn_dup(name); e->kind = KN_E_CUSTOM + d->etypes->len; kn_vec_push(d->etypes, e as int); ei = d->etypes->len - 1;
+    }
+    let kind = kn_dom_etype(d, ei)->kind;
+    let items = kn_split(body, '|', true);
+    for (a in 0..items->len) {
+        let item = kn_vec_str(items, a);
+        let eq = kn_index(item, '=');
+        var canon: *u8 = null;
+        if (eq < 0) { canon = kn_trim(item); kn_gaz_add(d->gaz, kind, canon, canon); }
+        else {
+            canon = kn_trim(kn_dupn(item, eq));
+            if (strlen(canon) == 0) { kn_set_error(sprintf("line %d: empty value name in entity '%s'", lineno, name)); return false; }
+            kn_gaz_add(d->gaz, kind, canon, canon);
+            let syn = kn_split(item + eq + 1, ',', true);
+            for (b in 0..syn->len) { kn_gaz_add(d->gaz, kind, canon, kn_vec_str(syn, b)); }
+        }
+    }
+    return true;
+}
+fn kn_slot_kind(d: *KnDomain, tname: *u8) -> int {
+    if (kn_eq(tname, "text")) { return KN_E_TEXT; }
+    let k = kn_kind_by_name(tname);
+    if (k >= 0) { return k; }
+    let ei = kn_etype_index(d, tname);
+    if (ei >= 0) { return kn_dom_etype(d, ei)->kind; }
+    return -1;
+}
+fn kn_parse_slot_list(d: *KnDomain, s: *u8, out: *KnVec, lineno: int) -> bool {
+    let items = kn_split(s, ',', true);
+    for (i in 0..items->len) {
+        let si = kn_slot_index(d, kn_vec_str(items, i));
+        if (si < 0) { kn_set_error(sprintf("line %d: unknown slot '%s'", lineno, kn_vec_str(items, i))); return false; }
+        kn_vec_push(out, si);
+    }
+    return true;
+}
+fn kn_parse_say(d: *KnDomain, act: *KnAct, body: *u8, lineno: int) -> bool {
+    var arrow = -1; let n = strlen(body);
+    for (i in 0..n - 1) { if (body[i] == '=' && body[i + 1] == '>') { arrow = i; break; } }
+    if (arrow < 0) { kn_set_error(sprintf("line %d: 'say:' needs 'slot=value, ... => text'", lineno)); return false; }
+    let say = kn_alloc(sizeof(KnSay)) as *KnSay; say->names = kn_vec_new(); say->vals = kn_vec_new(); say->lang = -1;
+    let left = kn_dupn(body, arrow); say->text = kn_trim(body + arrow + 2);
+    let parts = kn_split(left, ',', true);
+    for (i in 0..parts->len) {
+        let p = kn_vec_str(parts, i); let eq = kn_index(p, '=');
+        if (eq > 0 && kn_slot_index(d, kn_trim(kn_dupn(p, eq))) >= 0) { kn_vec_push(say->names, kn_trim(kn_dupn(p, eq)) as int); kn_vec_push(say->vals, kn_trim(p + eq + 1) as int); }
+        else if (say->vals->len > 0) { let prev = kn_vec_str(say->vals, say->vals->len - 1); let joined = kn_cat(kn_cat(prev, ", "), p); say->vals->p[say->vals->len - 1] = joined as int; }
+        else if (eq > 0) { kn_set_error(sprintf("line %d: unknown slot '%s' in say:", lineno, kn_trim(kn_dupn(p, eq)))); return false; }
+    }
+    kn_vec_push(act->says, say as int);
+    return true;
+}
+
+/// does the line start with `key` + optional ".xx" language tag + `stop` (':' or ' ')?  Returns the position after it, or -1; *lang = the tag's language (-1 when there is none)
+fn kn_tagged(line: *u8, key: *u8, stop: int, lang: *int) -> int {
+    let n = strlen(key);
+    if (strncmp(line, key, n) != 0) { return -1; }
+    var i = n; *lang = -1;
+    if (line[i] == '.') {
+        var j = i + 1; while (kn_isalpha(line[j])) { j++; }
+        let tag = kn_dupn(line + i + 1, j - i - 1); let l = kn_lang_by_name(tag); kn_free(tag);
+        if (l < 0) { return -1; }
+        *lang = l; i = j;
+    }
+    if (line[i] != stop) { return -1; }
+    return i + 1;
+}
+/// "from, passengers = 1, note?, origin <- from" -> the argument lists of a function
+fn kn_parse_args(d: *KnDomain, f: *KnFunc, body: *u8, lineno: int) -> bool {
+    let items = kn_split(body, ',', true);
+    for (i in 0..items->len) {
+        var item = kn_vec_str(items, i); var argname: *u8 = null; var rest: *u8 = item;
+        let arrow = strstr(item, "<-");
+        if (arrow >= 0) { argname = kn_trim(kn_dupn(item, arrow)); rest = kn_trim(item + arrow + 2); }
+        var def: *u8 = null; var req = 1;
+        let eq = kn_index(rest, '=');
+        if (eq >= 0) { def = kn_trim(rest + eq + 1); rest = kn_trim(kn_dupn(rest, eq)); req = 0; }
+        if (kn_ends(rest, "?")) { rest = kn_trim(kn_dupn(rest, strlen(rest) - 1)); req = 0; }
+        let si = kn_slot_index(d, rest);
+        if (si < 0) { kn_set_error(sprintf("line %d: argument '%s' is not a slot", lineno, rest)); return false; }
+        kn_vec_push(f->argname, (argname != null ? argname : kn_dup(rest)) as int); kn_vec_push(f->argslot, si);
+        kn_vec_push(f->argdef, def as int); kn_vec_push(f->argreq, req);
+    }
+    return true;
+}
+fn kn_parse_filters(d: *KnDomain, r: *KnRag, body: *u8, lineno: int) -> bool {
+    let items = kn_split(body, ',', true);
+    for (i in 0..items->len) {
+        let item = kn_vec_str(items, i); let arrow = strstr(item, "<-");
+        var key: *u8 = null; var slot: *u8 = null;
+        if (arrow >= 0) { key = kn_trim(kn_dupn(item, arrow)); slot = kn_trim(item + arrow + 2); } else { key = kn_trim(item); slot = kn_trim(item); }
+        let si = kn_slot_index(d, slot);
+        if (si < 0) { kn_set_error(sprintf("line %d: filter slot '%s' is unknown", lineno, slot)); return false; }
+        kn_vec_push(r->fkey, kn_lower(key) as int); kn_vec_push(r->fslot, si);
+    }
+    return true;
+}
+
+/// parse the text of a .knl file.  Returns null on an error; kn_error() says which line.
+fn kn_domain_parse(src: *u8) -> *KnDomain {
+    let d = kn_dom_new("domain");
+    d->src = kn_dup(src);
+    let lines = kn_split(src, '\n', false);
+    var cur_intent = -1; var cur_act = -1; var cur_func = -1; var cur_rag = -1; var mode = 0;      // 0 top, 1 intent, 2 act, 3 function, 4 rag
+    for (ln in 0..lines->len) {
+        let raw = kn_vec_str(lines, ln); let lineno = ln + 1;
+        if (strlen(raw) == 0 || raw[0] == '#') { continue; }
+        let line = raw;
+        if (kn_starts(line, "domain ")) { kn_free(d->name); d->name = kn_trim(line + 7); continue; }
+        if (kn_starts(line, "langs:")) {
+            let items = kn_split(line + 6, ',', true); var mask = 0; var first = -1;
+            for (q in 0..items->len) { let l = kn_lang_by_name(kn_vec_str(items, q)); if (l < 0) { kn_set_error(sprintf("line %d: unknown language '%s' (en es de hi zh ja ar ru)", lineno, kn_vec_str(items, q))); return null; } mask = mask | (1 << l); if (first < 0) { first = l; } }
+            if (mask != 0) { d->langs = mask; d->deflang = first; }
+            continue;
+        }
+        if (kn_starts(line, "threshold:")) { d->threshold = atof(kn_trim(line + 10)); continue; }
+        if (kn_starts(line, "entity ")) {
+            let colon = kn_index(line, ':');
+            if (colon < 0) { kn_set_error(sprintf("line %d: entity needs 'entity name: values'", lineno)); return null; }
+            let name = kn_trim(kn_dupn(line + 7, colon - 7));
+            if (!kn_parse_entity(d, name, line + colon + 1, lineno)) { return null; }
+            continue;
+        }
+        if (kn_starts(line, "slot ")) {
+            let colon = kn_index(line, ':');
+            if (colon < 0) { kn_set_error(sprintf("line %d: slot needs 'slot name: type'", lineno)); return null; }
+            let name = kn_trim(kn_dupn(line + 5, colon - 5));
+            var rest = kn_trim(line + colon + 1); var multi = 0;
+            if (kn_ends(rest, " multi")) { multi = 1; let r2 = kn_dupn(rest, strlen(rest) - 6); rest = kn_trim(r2); }
+            let kind = kn_slot_kind(d, rest);
+            if (kind < 0) { kn_set_error(sprintf("line %d: unknown slot type '%s' (declare the entity first)", lineno, rest)); return null; }
+            if (kn_slot_index(d, name) >= 0) { kn_set_error(sprintf("line %d: slot '%s' is declared twice", lineno, name)); return null; }
+            let s = kn_alloc(sizeof(KnSlot)) as *KnSlot; s->name = name; s->kind = kind; s->multi = multi; s->prompt = null;
+            kn_vec_push(d->slots, s as int);
+            continue;
+        }
+        if (kn_starts(line, "intent ")) {
+            let name = kn_trim(line + 7);
+            if (kn_intent_index(d, name) >= 0) { kn_set_error(sprintf("line %d: intent '%s' is declared twice", lineno, name)); return null; }
+            let it = kn_alloc(sizeof(KnIntent)) as *KnIntent; it->name = name; it->req = kn_vec_new(); it->opt = kn_vec_new(); it->ex = kn_vec_new(); it->ask_slot = kn_vec_new(); it->ask_text = kn_vec_new(); it->ask_lang = kn_vec_new();
+            kn_vec_push(d->intents, it as int); cur_intent = d->intents->len - 1; mode = 1; continue;
+        }
+        if (kn_starts(line, "act ")) {
+            let name = kn_trim(line + 4);
+            if (kn_act_index(d, name) >= 0) { kn_set_error(sprintf("line %d: act '%s' is declared twice", lineno, name)); return null; }
+            let a = kn_alloc(sizeof(KnAct)) as *KnAct; a->name = name; a->tpl = kn_vec_new(); a->says = kn_vec_new(); a->tpl_lang = kn_vec_new();
+            kn_vec_push(d->acts, a as int); cur_act = d->acts->len - 1; mode = 2; continue;
+        }
+        if (kn_starts(line, "function ")) {
+            let name = kn_trim(line + 9);
+            if (kn_func_index(d, name) >= 0) { kn_set_error(sprintf("line %d: function '%s' is declared twice", lineno, name)); return null; }
+            let f = kn_alloc(sizeof(KnFunc)) as *KnFunc; f->name = name; f->intent = -1; f->argname = kn_vec_new(); f->argslot = kn_vec_new(); f->argdef = kn_vec_new(); f->argreq = kn_vec_new(); f->outs = kn_vec_new();
+            kn_vec_push(d->funcs, f as int); cur_func = d->funcs->len - 1; mode = 3; continue;
+        }
+        if (kn_eq(line, "rag") || kn_starts(line, "rag ")) {
+            let r = kn_alloc(sizeof(KnRag)) as *KnRag; r->intent = -1; r->top = 3; r->min_score = 0.25; r->min_cov = 0.35; r->fkey = kn_vec_new(); r->fslot = kn_vec_new();
+            kn_vec_push(d->rags, r as int); cur_rag = d->rags->len - 1; mode = 4; continue;
+        }
+        if (mode == 3 || mode == 4) {
+            var target = -1;
+            if (kn_starts(line, "intent:")) {
+                target = kn_intent_index(d, kn_trim(line + 7));
+                if (target < 0) { kn_set_error(sprintf("line %d: unknown intent '%s' (declare the intent above)", lineno, kn_trim(line + 7))); return null; }
+                if (mode == 3) { kn_dom_func(d, cur_func)->intent = target; } else { kn_dom_rag(d, cur_rag)->intent = target; }
+                continue;
+            }
+            if (kn_starts(line, "says:")) { if (mode == 3) { kn_dom_func(d, cur_func)->says = kn_trim(line + 5); } else { kn_dom_rag(d, cur_rag)->says = kn_trim(line + 5); } continue; }
+            if (mode == 3 && kn_starts(line, "confirm:")) { kn_dom_func(d, cur_func)->confirm = kn_trim(line + 8); continue; }
+            if (mode == 3 && kn_starts(line, "returns:")) { let items = kn_split(line + 8, ',', true); for (q in 0..items->len) { kn_vec_push(kn_dom_func(d, cur_func)->outs, items->p[q]); } kn_vec_free(items); continue; }
+            if (mode == 3 && kn_starts(line, "args:")) { if (!kn_parse_args(d, kn_dom_func(d, cur_func), line + 5, lineno)) { return null; } continue; }
+            if (mode == 4 && kn_starts(line, "top:")) { kn_dom_rag(d, cur_rag)->top = atoi(kn_trim(line + 4)); continue; }
+            if (mode == 4 && kn_starts(line, "min_score:")) { kn_dom_rag(d, cur_rag)->min_score = atof(kn_trim(line + 10)); continue; }
+            if (mode == 4 && kn_starts(line, "min_coverage:")) { kn_dom_rag(d, cur_rag)->min_cov = atof(kn_trim(line + 13)); continue; }
+            if (mode == 4 && kn_starts(line, "filter:")) { if (!kn_parse_filters(d, kn_dom_rag(d, cur_rag), line + 7, lineno)) { return null; } continue; }
+        }
+        if (mode == 1) {
+            let it = kn_dom_intent(d, cur_intent);
+            if (kn_starts(line, "requires:")) { if (!kn_parse_slot_list(d, line + 9, it->req, lineno)) { return null; } continue; }
+            if (kn_starts(line, "optional:")) { if (!kn_parse_slot_list(d, line + 9, it->opt, lineno)) { return null; } continue; }
+            var alang = -1; let ap = kn_tagged(line, "ask", ' ', &alang);
+            if (ap >= 0) {
+                let colon = kn_index(line, ':');
+                if (colon < 0) { kn_set_error(sprintf("line %d: 'ask slot: question'", lineno)); return null; }
+                let si = kn_slot_index(d, kn_trim(kn_dupn(line + ap, colon - ap)));
+                if (si < 0) { kn_set_error(sprintf("line %d: unknown slot in 'ask'", lineno)); return null; }
+                kn_vec_push(it->ask_slot, si); kn_vec_push(it->ask_text, kn_trim(line + colon + 1) as int); kn_vec_push(it->ask_lang, alang); continue;
+            }
+            if (kn_starts(line, "example:")) {
+                let ex = kn_parse_example(d, kn_trim(line + 8), cur_intent, lineno);
+                if (ex == null) { return null; }
+                kn_vec_push(it->ex, ex as int); continue;
+            }
+        }
+        if (mode == 2) {
+            let a = kn_dom_act(d, cur_act);
+            var tlang = -1; let tp = kn_tagged(line, "template", ':', &tlang);
+            if (tp >= 0) { kn_vec_push(a->tpl, kn_trim(line + tp) as int); kn_vec_push(a->tpl_lang, tlang); continue; }
+            var slang = -1; let sp2 = kn_tagged(line, "say", ':', &slang);
+            if (sp2 >= 0) { if (!kn_parse_say(d, a, line + sp2, lineno)) { return null; } (a->says->p[a->says->len - 1] as *KnSay)->lang = slang; continue; }
+        }
+        kn_set_error(sprintf("line %d: cannot understand '%s'", lineno, line));
+        return null;
+    }
+    // functions: each needs an intent, and the slots its arguments read become legal slots of that intent
+    for (fi in 0..d->funcs->len) {
+        let f = kn_dom_func(d, fi);
+        if (f->intent < 0) { kn_set_error(sprintf("function '%s' has no 'intent:'", f->name)); return null; }
+        if (kn_func_for_intent(d, f->intent) != fi) { kn_set_error(sprintf("intent '%s' is bound to two functions", kn_dom_intent(d, f->intent)->name)); return null; }
+        let it = kn_dom_intent(d, f->intent);
+        for (a in 0..f->argslot->len) { let si = f->argslot->p[a]; if (!kn_intent_allows(it, si) && (it->req->len + it->opt->len) > 0) { kn_vec_push(it->opt, si); } }
+    }
+    for (ri in 0..d->rags->len) {
+        let r = kn_dom_rag(d, ri);
+        if (r->intent < 0) { kn_set_error("a rag block has no 'intent:'"); return null; }
+        let it = kn_dom_intent(d, r->intent);
+        for (a in 0..r->fslot->len) { let si = r->fslot->p[a]; if (!kn_intent_allows(it, si) && (it->req->len + it->opt->len) > 0) { kn_vec_push(it->opt, si); } }
+    }
+    return d;
+}
+fn kn_domain_load(path: *u8) -> *KnDomain {
+    var n = 0; let src = kn_read_file(path, &n);
+    if (src == null) { return null; }
+    let d = kn_domain_parse(src);
+    kn_free(src);
+    return d;
+}
+/// the example's text with the annotations of the intent: for statistics and tools
+fn kn_domain_example_count(d: *KnDomain) -> int { var n = 0; for (i in 0..d->intents->len) { let it = kn_dom_intent(d, i); for (e in 0..it->ex->len) { if (kn_dom_example(it, e)->skip == 0) { n++; } } } return n; }

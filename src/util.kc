@@ -1,0 +1,291 @@
+// util.kc -- shared helpers of knlpai: strings, a string builder, growable vectors, a string->int hash map, a random generator,
+// whole-file reading and writing, and a binary buffer for model files.   Author: Divyanshu Sinha (MIT License)
+
+#ifdef __WINDOWS__
+extern fn fopen(path: *u8, mode: *u8) -> *u8 from "msvcrt.dll";
+extern fn fread(p: *u8, size: int, n: int, f: *u8) -> int from "msvcrt.dll";
+extern fn fwrite(p: *u8, size: int, n: int, f: *u8) -> int from "msvcrt.dll";
+extern fn fclose(f: *u8) -> int from "msvcrt.dll";
+#else
+#ifdef __MACOS__
+extern fn fopen(path: *u8, mode: *u8) -> *u8;
+extern fn fread(p: *u8, size: int, n: int, f: *u8) -> int;
+extern fn fwrite(p: *u8, size: int, n: int, f: *u8) -> int;
+extern fn fclose(f: *u8) -> int;
+#else
+extern fn fopen(path: *u8, mode: *u8) -> *u8 from "libc.so.6";
+extern fn fread(p: *u8, size: int, n: int, f: *u8) -> int from "libc.so.6";
+extern fn fwrite(p: *u8, size: int, n: int, f: *u8) -> int from "libc.so.6";
+extern fn fclose(f: *u8) -> int from "libc.so.6";
+#endif
+#endif
+
+// ---- allocation.  kn_alloc is the only allocator of the library; inside kn_arena_begin() .. kn_arena_end() it hands out memory from a scratch
+// arena that is released in one step (temporaries of a retrieval or a beam search), and kn_free ignores arena memory.  Whatever has to outlive
+// the scope is copied out with the arena paused.
+struct KnArenaBlock { base: *u8, size: int, used: int, next: *KnArenaBlock }
+var kn_ar: *KnArenaBlock;
+var kn_ar_depth: int;
+fn kn_alloc(n: int) -> *u8 {
+    if (kn_ar_depth <= 0) { return alloc(n); }
+    let n8 = (n + 15) & (0 - 16);
+    if (kn_ar == null || kn_ar->used + n8 > kn_ar->size) {
+        var sz = 262144; if (n8 * 2 > sz) { sz = n8 * 2; }
+        let b = alloc(sizeof(KnArenaBlock)) as *KnArenaBlock; b->base = alloc(sz); b->size = sz; b->next = kn_ar; kn_ar = b;
+    }
+    let p = kn_ar->base + kn_ar->used; kn_ar->used = kn_ar->used + n8;
+    return p;
+}
+fn kn_in_arena(p: *u8) -> bool {
+    var b = kn_ar;
+    while (b != null) { if (p >= b->base && p < b->base + b->size) { return true; } b = b->next; }
+    return false;
+}
+/// free a block of kn_alloc; a no-op for arena memory
+fn kn_free(p: *u8) { if (p == null) { return; } if (kn_ar != null && kn_in_arena(p)) { return; } free(p); }
+fn kn_arena_begin() { kn_ar_depth++; }
+fn kn_arena_end() {
+    kn_ar_depth--;
+    if (kn_ar_depth > 0) { return; }
+    kn_ar_depth = 0;
+    while (kn_ar != null) { let nx = kn_ar->next; free(kn_ar->base); free(kn_ar as *u8); kn_ar = nx; }
+}
+/// run the next allocations on the heap again (returns the depth to give back to kn_arena_resume)
+fn kn_arena_pause() -> int { let d = kn_ar_depth; kn_ar_depth = 0; return d; }
+fn kn_arena_resume(d: int) { kn_ar_depth = d; }
+/// replace a heap-owned string field from inside an arena scope
+fn kn_heap_set(slot: **u8, v: *u8) { let d = kn_arena_pause(); let old = *slot; let nv = kn_dup(v); *slot = nv; kn_free(old); kn_arena_resume(d); }
+
+// ---- diagnostics: the library never aborts; it records the last error and returns a failure value
+var kn_last_error: *u8;
+/// record an error message (copied; the previous one is released)
+fn kn_set_error(msg: *u8) { let old = kn_last_error; kn_last_error = msg == null ? null : kn_dup(msg); if (old != null) { kn_free(old); } }
+fn kn_error() -> *u8 { return kn_last_error == null ? "" : kn_last_error; }
+fn kn_clear_error() { let old = kn_last_error; kn_last_error = null; if (old != null) { kn_free(old); } }
+
+fn kn_min(a: int, b: int) -> int { return a < b ? a : b; }
+fn kn_max(a: int, b: int) -> int { return a > b ? a : b; }
+fn kn_absf(x: float) -> float { return x < 0.0 ? 0.0 - x : x; }
+
+// ---- strings (UTF-8 byte strings; case mapping is ASCII only, every byte >= 0x80 is treated as a letter)
+fn kn_eq(a: *u8, b: *u8) -> bool { return strcmp(a, b) == 0; }
+fn kn_starts(s: *u8, p: *u8) -> bool { let n = strlen(p); return strncmp(s, p, n) == 0; }
+fn kn_ends(s: *u8, p: *u8) -> bool { let n = strlen(s); let m = strlen(p); if (m > n) { return false; } return strcmp(s + (n - m), p) == 0; }
+fn kn_lc(c: int) -> int { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+fn kn_isdig(c: int) -> bool { return c >= '0' && c <= '9'; }
+fn kn_isalpha(c: int) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128; }
+fn kn_isalnum(c: int) -> bool { return kn_isalpha(c) || kn_isdig(c); }
+fn kn_isspace(c: int) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+fn kn_isupper(c: int) -> bool { return c >= 'A' && c <= 'Z'; }
+/// the integer in the first n bytes of s (no allocation)
+fn kn_atoin(s: *u8, n: int) -> int { var v = 0; var neg = false; var i = 0; if (n > 0 && s[0] == '-') { neg = true; i = 1; } while (i < n && kn_isdig(s[i])) { v = v * 10 + (s[i] - '0'); i++; } return neg ? 0 - v : v; }
+fn kn_dupn(s: *u8, n: int) -> *u8 { let r = kn_alloc(n + 1); memcpy(r, s, n); r[n] = 0; return r; }
+fn kn_dup(s: *u8) -> *u8 { return kn_dupn(s, strlen(s)); }
+fn kn_lower(s: *u8) -> *u8 { let n = strlen(s); let r = kn_alloc(n + 1); for (i in 0..n) { r[i] = kn_lc(s[i]) as u8; } return r; }
+fn kn_lowern(s: *u8, n: int) -> *u8 { let r = kn_alloc(n + 1); for (i in 0..n) { r[i] = kn_lc(s[i]) as u8; } return r; }
+fn kn_eqi(a: *u8, b: *u8) -> bool { return strcasecmp(a, b) == 0; }
+fn kn_trim(s: *u8) -> *u8 {
+    var a = 0; var b = strlen(s);
+    while (a < b && kn_isspace(s[a])) { a++; }
+    while (b > a && kn_isspace(s[b - 1])) { b--; }
+    return kn_dupn(s + a, b - a);
+}
+/// the first n bytes of s, trimmed, as a new string
+fn kn_trimn(s: *u8, n: int) -> *u8 { var a = 0; var b = n; while (a < b && kn_isspace(s[a])) { a++; } while (b > a && kn_isspace(s[b - 1])) { b--; } return kn_dupn(s + a, b - a); }
+/// append a string and release it (for results of kn_ordinal, kn_with_commas, ...)
+fn kn_sb_take_s(sb: *KnSb, t: *u8) { kn_sb_s(sb, t); kn_free(t); }
+fn kn_cat(a: *u8, b: *u8) -> *u8 { let n = strlen(a); let m = strlen(b); let r = kn_alloc(n + m + 1); memcpy(r, a, n); memcpy(r + n, b, m); r[n + m] = 0; return r; }
+/// a + b + c in one allocation
+fn kn_wrap(a: *u8, b: *u8, c: *u8) -> *u8 { let n = strlen(a); let m = strlen(b); let k = strlen(c); let r = kn_alloc(n + m + k + 1); memcpy(r, a, n); memcpy(r + n, b, m); memcpy(r + n + m, c, k); r[n + m + k] = 0; return r; }
+fn kn_capitalize(s: *u8) -> *u8 { let r = kn_dup(s); if (r[0] >= 'a' && r[0] <= 'z') { r[0] = (r[0] - 32) as u8; } return r; }
+fn kn_upper(s: *u8) -> *u8 { let n = strlen(s); let r = kn_alloc(n + 1); for (i in 0..n) { var c = s[i] as int; if (c >= 'a' && c <= 'z') { c = c - 32; } r[i] = c as u8; } return r; }
+/// Title Case: the first letter of every word
+fn kn_title(s: *u8) -> *u8 {
+    let n = strlen(s); let r = kn_dup(s); var start = true;
+    for (i in 0..n) { let c = r[i] as int; if (kn_isspace(c) || c == '-') { start = true; } else { if (start && c >= 'a' && c <= 'z') { r[i] = (c - 32) as u8; } start = false; } }
+    return r;
+}
+/// index of the first occurrence of `c` in s, or -1
+fn kn_index(s: *u8, c: int) -> int { let n = strlen(s); for (i in 0..n) { if (s[i] == c) { return i; } } return -1; }
+fn kn_contains(h: *u8, n: *u8) -> bool { return strstr(h, n) >= 0; }
+fn kn_is_vowel(c: int) -> bool { let l = kn_lc(c); return l == 'a' || l == 'e' || l == 'i' || l == 'o' || l == 'u'; }
+
+/// edit distance (Damerau: a swap of two neighbours costs 1), bounded: returns > limit as soon as it is certain
+fn kn_editdist(a: *u8, b: *u8, limit: int) -> int {
+    let n = strlen(a); let m = strlen(b);
+    if (n - m > limit || m - n > limit) { return limit + 1; }
+    let w = m + 1;
+    let d = kn_alloc(3 * w * 8) as *int;
+    // rows: prev2, prev, cur rotated by index
+    for (j in 0..w) { d[1 * w + j] = j; }
+    for (i in 1..n + 1) {
+        let cur = (i % 3) * w; let prev = ((i + 2) % 3) * w; let prev2 = ((i + 1) % 3) * w;
+        d[cur] = i;
+        var rowmin = d[cur];
+        for (j in 1..m + 1) {
+            var cost = 1; if (a[i - 1] == b[j - 1]) { cost = 0; }
+            var v = d[prev + j] + 1;
+            let ins = d[cur + j - 1] + 1; if (ins < v) { v = ins; }
+            let sub = d[prev + j - 1] + cost; if (sub < v) { v = sub; }
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) { let tr = d[prev2 + j - 2] + 1; if (tr < v) { v = tr; } }
+            d[cur + j] = v;
+            if (v < rowmin) { rowmin = v; }
+        }
+        if (rowmin > limit) { kn_free(d as *u8); return limit + 1; }
+    }
+    let r = d[(n % 3) * w + m];
+    kn_free(d as *u8);
+    return r;
+}
+
+// ---- hashing
+fn kn_hash(s: *u8) -> int {
+    var h = 2166136261;
+    var i = 0;
+    while (s[i] != 0) { h = ((h ^ s[i]) * 16777619) & 0xFFFFFFFF; i++; }
+    return h;
+}
+fn kn_hash2(h0: int, s: *u8) -> int {            // continue a hash with another string
+    var h = h0; var i = 0;
+    while (s[i] != 0) { h = ((h ^ s[i]) * 16777619) & 0xFFFFFFFF; i++; }
+    return h;
+}
+fn kn_hashi(h0: int, v: int) -> int { var h = (h0 ^ (v & 0xFFFFFFFF)) * 16777619; h = (h ^ (h >> 15)) & 0xFFFFFFFF; return h; }
+
+// ---- a growable string builder
+struct KnSb { p: *u8, len: int, cap: int }
+fn kn_sb_new() -> *KnSb { let s = kn_alloc(sizeof(KnSb)) as *KnSb; s->cap = 128; s->p = kn_alloc(s->cap); return s; }
+fn kn_sb_grow(s: *KnSb, extra: int) {
+    if (s->len + extra + 1 <= s->cap) { return; }
+    var nc = s->cap * 2; while (nc < s->len + extra + 1) { nc = nc * 2; }
+    let np = kn_alloc(nc); memcpy(np, s->p, s->len); kn_free(s->p); s->p = np; s->cap = nc;
+}
+fn kn_sb_n(s: *KnSb, t: *u8, n: int) { kn_sb_grow(s, n); memcpy(s->p + s->len, t, n); s->len = s->len + n; s->p[s->len] = 0; }
+fn kn_sb_s(s: *KnSb, t: *u8) { kn_sb_n(s, t, strlen(t)); }
+fn kn_sb_c(s: *KnSb, c: int) { kn_sb_grow(s, 1); s->p[s->len] = c as u8; s->len++; s->p[s->len] = 0; }
+fn kn_sb_i(s: *KnSb, v: int) { let t = itoa(v); kn_sb_s(s, t); kn_free(t); }
+fn kn_sb_i2(s: *KnSb, v: int) { if (v < 10) { kn_sb_c(s, '0'); } kn_sb_i(s, v); }
+fn kn_sb_f(s: *KnSb, v: float, dec: int) { let fmt = sprintf("%%.%df", dec); let t = sprintf(fmt, v); kn_sb_s(s, t); free(fmt); free(t); }
+/// the finished string; the builder is released
+fn kn_sb_take(s: *KnSb) -> *u8 { let r = s->p; kn_free(s as *u8); return r; }
+fn kn_sb_last(s: *KnSb) -> int { return s->len == 0 ? 0 : s->p[s->len - 1]; }
+
+// ---- a growable vector of 64-bit values (integers, or pointers stored as integers)
+struct KnVec { p: *int, len: int, cap: int }
+fn kn_vec_new() -> *KnVec { let v = kn_alloc(sizeof(KnVec)) as *KnVec; v->cap = 8; v->p = kn_alloc(v->cap * 8) as *int; return v; }
+fn kn_vec_push(v: *KnVec, x: int) {
+    if (v->len + 1 > v->cap) { let nc = v->cap * 2; let np = kn_alloc(nc * 8) as *int; memcpy(np as *u8, v->p as *u8, v->len * 8); kn_free(v->p as *u8); v->p = np; v->cap = nc; }
+    v->p[v->len] = x; v->len++;
+}
+fn kn_vec_get(v: *KnVec, i: int) -> int { return v->p[i]; }
+fn kn_vec_str(v: *KnVec, i: int) -> *u8 { return v->p[i] as *u8; }
+fn kn_vec_free(v: *KnVec) { if (v == null) { return; } kn_free(v->p as *u8); kn_free(v as *u8); }
+fn kn_vec_free_deep(v: *KnVec) { if (v == null) { return; } for (i in 0..v->len) { kn_free(v->p[i] as *u8); } kn_vec_free(v); }
+/// index of the string `s` in a vector of strings, or -1
+fn kn_vec_find(v: *KnVec, s: *u8) -> int { for (i in 0..v->len) { if (strcmp(v->p[i] as *u8, s) == 0) { return i; } } return -1; }
+
+/// split on a separator character; items are trimmed, empty ones dropped when skip_empty
+fn kn_split(s: *u8, sep: int, skip_empty: bool) -> *KnVec {
+    let out = kn_vec_new(); let n = strlen(s); var start = 0;
+    for (i in 0..n + 1) {
+        if (i == n || s[i] == sep) {
+            let piece = kn_dupn(s + start, i - start);
+            let t = kn_trim(piece); kn_free(piece);
+            if (strlen(t) == 0 && skip_empty) { kn_free(t); } else { kn_vec_push(out, t as int); }
+            start = i + 1;
+        }
+    }
+    return out;
+}
+
+// ---- string -> int map (open addressing, the keys are copied)
+struct KnMap { keys: *int, vals: *int, cap: int, len: int }
+fn kn_map_new() -> *KnMap { let m = kn_alloc(sizeof(KnMap)) as *KnMap; m->cap = 64; m->keys = kn_alloc(m->cap * 8) as *int; m->vals = kn_alloc(m->cap * 8) as *int; return m; }
+fn kn_map_slot(m: *KnMap, key: *u8) -> int {
+    var i = kn_hash(key) & (m->cap - 1);
+    while (m->keys[i] != 0) { if (strcmp(m->keys[i] as *u8, key) == 0) { return i; } i = (i + 1) & (m->cap - 1); }
+    return i;
+}
+fn kn_map_put(m: *KnMap, key: *u8, val: int) {
+    if ((m->len + 1) * 2 > m->cap) {
+        let ok = m->keys; let ov = m->vals; let oc = m->cap;
+        m->cap = oc * 2; m->keys = kn_alloc(m->cap * 8) as *int; m->vals = kn_alloc(m->cap * 8) as *int;
+        for (i in 0..oc) { if (ok[i] != 0) { let s = kn_map_slot(m, ok[i] as *u8); m->keys[s] = ok[i]; m->vals[s] = ov[i]; } }
+        kn_free(ok as *u8); kn_free(ov as *u8);
+    }
+    let s = kn_map_slot(m, key);
+    if (m->keys[s] == 0) { m->keys[s] = kn_dup(key) as int; m->len++; }
+    m->vals[s] = val;
+}
+/// release a map and its (copied) keys; the values are the caller's
+fn kn_map_free(m: *KnMap) { if (m == null) { return; } for (i in 0..m->cap) { if (m->keys[i] != 0) { kn_free(m->keys[i] as *u8); } } kn_free(m->keys as *u8); kn_free(m->vals as *u8); kn_free(m as *u8); }
+fn kn_map_has(m: *KnMap, key: *u8) -> bool { return m->keys[kn_map_slot(m, key)] != 0; }
+fn kn_map_get(m: *KnMap, key: *u8, dflt: int) -> int { let s = kn_map_slot(m, key); if (m->keys[s] == 0) { return dflt; } return m->vals[s]; }
+fn kn_map_add(m: *KnMap, key: *u8, delta: int) { kn_map_put(m, key, kn_map_get(m, key, 0) + delta); }
+
+// ---- deterministic random numbers (xorshift64*)
+struct KnRng { s: int }
+fn kn_rng(seed: int) -> *KnRng { let r = kn_alloc(sizeof(KnRng)) as *KnRng; r->s = seed * 2654435761 + 88172645463325252; if (r->s == 0) { r->s = 1; } return r; }
+fn kn_rng_next(r: *KnRng) -> int {
+    var x = r->s; x = x ^ (x << 13); x = x ^ ((x >> 7) & 0x01FFFFFFFFFFFFFF); x = x ^ (x << 17); r->s = x;
+    return (x >> 11) & 0x1FFFFFFFFFFFFF;
+}
+fn kn_rng_below(r: *KnRng, n: int) -> int { if (n <= 1) { return 0; } return kn_rng_next(r) % n; }
+fn kn_rng_f(r: *KnRng) -> float { return (kn_rng_next(r) & 0xFFFFFF) as float / 16777216.0; }
+fn kn_rng_normal(r: *KnRng) -> float {
+    var u = kn_rng_f(r); if (u < 0.0000001) { u = 0.0000001; }
+    let v = kn_rng_f(r);
+    return sqrt(0.0 - 2.0 * log(u)) * cos(6.283185307179586 * v);
+}
+fn kn_shuffle(r: *KnRng, a: *int, n: int) { var i = n - 1; while (i > 0) { let j = kn_rng_below(r, i + 1); let t = a[i]; a[i] = a[j]; a[j] = t; i--; } }
+
+// ---- files
+/// the whole file as a zero-terminated string; null when it cannot be read.  *n receives the size.
+fn kn_read_file(path: *u8, n: *int) -> *u8 {
+    let f = fopen(path, "rb");
+    if (f == null) { kn_set_error("cannot open file"); return null; }
+    var cap = 65536; var len = 0; var buf = kn_alloc(cap);
+    loop {
+        if (len + 4096 + 1 > cap) { let nb = kn_alloc(cap * 2); memcpy(nb, buf, len); kn_free(buf); buf = nb; cap = cap * 2; }
+        let got = fread(buf + len, 1, 4096, f);
+        if (got <= 0) { break; }
+        len = len + got;
+    }
+    fclose(f);
+    buf[len] = 0;
+    if (n != null) { *n = len; }
+    return buf;
+}
+fn kn_write_file(path: *u8, data: *u8, n: int) -> bool {
+    let f = fopen(path, "wb");
+    if (f == null) { kn_set_error("cannot create file"); return false; }
+    let w = fwrite(data, 1, n, f);
+    fclose(f);
+    return w == n;
+}
+
+// ---- a binary writer / reader for model files (little endian; floats stored as f32)
+struct KnBin { p: *u8, len: int, cap: int, pos: int, bad: int }
+fn kn_bin_new() -> *KnBin { let b = kn_alloc(sizeof(KnBin)) as *KnBin; b->cap = 4096; b->p = kn_alloc(b->cap); return b; }
+fn kn_bin_of(p: *u8, n: int) -> *KnBin { let b = kn_alloc(sizeof(KnBin)) as *KnBin; b->p = p; b->len = n; b->cap = n; return b; }
+fn kn_bin_need(b: *KnBin, extra: int) {
+    if (b->len + extra <= b->cap) { return; }
+    var nc = b->cap * 2; while (nc < b->len + extra) { nc = nc * 2; }
+    let np = kn_alloc(nc); memcpy(np, b->p, b->len); kn_free(b->p); b->p = np; b->cap = nc;
+}
+fn kn_bin_i(b: *KnBin, v: int) { kn_bin_need(b, 8); *((b->p + b->len) as *int) = v; b->len = b->len + 8; }
+fn kn_bin_f(b: *KnBin, v: float) { kn_bin_need(b, 4); var f: f32 = v; *((b->p + b->len) as *u32) = *(&f as *u32); b->len = b->len + 4; }
+fn kn_bin_s(b: *KnBin, s: *u8) { let n = strlen(s); kn_bin_i(b, n); kn_bin_need(b, n); memcpy(b->p + b->len, s, n); b->len = b->len + n; }
+fn kn_rd_i(b: *KnBin) -> int { if (b->pos + 8 > b->len) { b->bad = 1; return 0; } let v = *((b->p + b->pos) as *int); b->pos = b->pos + 8; return v; }
+fn kn_rd_f(b: *KnBin) -> float { if (b->pos + 4 > b->len) { b->bad = 1; return 0.0; } let u = *((b->p + b->pos) as *u32); b->pos = b->pos + 4; var v: u32 = u; return *(&v as *f32); }
+fn kn_rd_s(b: *KnBin) -> *u8 {
+    let n = kn_rd_i(b);
+    if (b->bad != 0 || n < 0 || b->pos + n > b->len) { b->bad = 1; return kn_dup(""); }
+    let r = kn_dupn(b->p + b->pos, n); b->pos = b->pos + n; return r;
+}
+fn kn_bin_bytes(b: *KnBin, p: *u8, n: int) { kn_bin_i(b, n); kn_bin_need(b, n); memcpy(b->p + b->len, p, n); b->len = b->len + n; }
+fn kn_rd_bytes(b: *KnBin, n: *int) -> *u8 {
+    let k = kn_rd_i(b);
+    if (b->bad != 0 || k < 0 || b->pos + k > b->len) { b->bad = 1; *n = 0; return kn_alloc(1); }
+    let r = kn_alloc(k + 1); memcpy(r, b->p + b->pos, k); b->pos = b->pos + k; *n = k; return r;
+}

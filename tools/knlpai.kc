@@ -1,0 +1,339 @@
+// knlpai -- command line tool of the KNLPAI library.
+//   knlpai train domain.knl [-o model.knm] [--epochs N] [--seed N] [-v]     train and save a model
+//   knlpai parse <model.knm|domain.knl> "text" [--today YYYY-MM-DD]          NLU: print the frame as JSON
+//   knlpai say <model.knm|domain.knl> <act> slot=value ...                   NLG: say an act with slots (template and learned)
+//   knlpai chat <model.knm|domain.knl>                                       a dialogue in the terminal
+//   knlpai extract "text"                                                    entities only (no model needed)
+//   knlpai eval domain.knl [folds]                                           cross-validation: intent accuracy and slot F1
+//   knlpai batch <model|domain> file.txt                                     one utterance per line, scored on a KGPU device
+//   knlpai ask <model|domain> --kb docs.kb "question"                       answer a question: calls the intent's function or retrieves
+//   knlpai call <model|domain> "text"                                       the function call (name + slot arguments) as JSON
+//   knlpai kb search docs.kb "question" [--top N]                           retrieval and the extractive answer, without a domain
+//   knlpai kb info docs.kb
+//   knlpai kbbatch docs.kb questions.txt                                    dense retrieval of many questions on a KGPU device
+//   knlpai check domain.knl [--strict]                                      lint a domain: what would silently make the model worse
+//   knlpai detect "text"                                                    the language of a text, with the evidence
+//   knlpai calibrate domain.knl [-o model.knm] [folds]                      fit the confidence temperature on held-out examples and save the model
+//   knlpai kb eval docs.kb questions.tsv [--min-score S] [--min-cov C]      retrieval accuracy; kb tune: the best thresholds for those questions
+//   knlpai bench <model|domain> [--kb docs.kb]                              training time, parse and retrieval throughput
+//   knlpai info <model.knm|domain.knl>
+//   (every command accepts --lang xx to treat all text as that language: en es de hi zh ja ar ru)
+//   (parse, chat, ask and batch accept --kb docs.kb, repeatable)
+import "../knlpai.kc";
+
+fn usage() -> int {
+    println("usage: knlpai train domain.knl [-o model.knm] [--epochs N] [--seed N] [-v]");
+    println("       knlpai parse <model.knm|domain.knl> \"text\" [--today YYYY-MM-DD]");
+    println("       knlpai say <model.knm|domain.knl> <act> slot=value ...");
+    println("       knlpai chat <model.knm|domain.knl>");
+    println("       knlpai extract \"text\" [--today YYYY-MM-DD]");
+    println("       knlpai eval domain.knl [folds]");
+    println("       knlpai batch <model.knm|domain.knl> file.txt");
+    println("       knlpai info <model.knm|domain.knl>");
+    return 2;
+}
+fn load_ai(path: *u8, verbose: int) -> *KnAi {
+    if (kn_ends(path, ".knl")) {
+        let d = kn_domain_load(path);
+        if (d == null) { println("error:", kn_error()); return null; }
+        kn_set_verbose(verbose);
+        let ai = kn_ai_train(d, kn_train_opts());
+        if (ai == null) { println("error:", kn_error()); }
+        return ai;
+    }
+    let ai = kn_ai_load(path);
+    if (ai == null) { println("error:", kn_error()); }
+    return ai;
+}
+fn attach_kbs(ai: *KnAi, argc: int, argv: **u8) {
+    for (i in 1..argc - 1) {
+        if (strcmp(argv[i], "--kb") == 0) {
+            let n = kn_ai_load_kb(ai, argv[i + 1]);
+            if (n < 0) { println("warning: cannot read", argv[i + 1]); } else { println(f"(knowledge base: {n} documents from {argv[i + 1]})"); }
+        }
+    }
+}
+fn set_lang(argc: int, argv: **u8) -> bool {
+    let l = opt(argc, argv, "--lang"); if (l == null) { return true; }
+    let i = kn_lang_by_name(l); if (i < 0) { println("error: unknown language", l, "(en es de hi zh ja ar ru)"); return false; }
+    kn_force_lang = i; return true;
+}
+fn opt(argc: int, argv: **u8, name: *u8) -> *u8 { for (i in 1..argc - 1) { if (strcmp(argv[i], name) == 0) { return argv[i + 1]; } } return null; }
+fn flag(argc: int, argv: **u8, name: *u8) -> bool { for (i in 1..argc) { if (strcmp(argv[i], name) == 0) { return true; } } return false; }
+fn set_today(argc: int, argv: **u8) {
+    let t = opt(argc, argv, "--today");
+    if (t != null && strlen(t) >= 10) { kn_set_today(atoi(kn_dupn(t, 4)), atoi(kn_dupn(t + 5, 2)), atoi(kn_dupn(t + 8, 2))); }
+}
+
+fn cmd_train(argc: int, argv: **u8) -> int {
+    if (argc < 3) { return usage(); }
+    let d = kn_domain_load(argv[2]);
+    if (d == null) { println("error:", kn_error()); return 1; }
+    let o = kn_train_opts();
+    let ep = opt(argc, argv, "--epochs"); if (ep != null) { o->intent_epochs = atoi(ep); }
+    let sd = opt(argc, argv, "--seed"); if (sd != null) { o->seed = atoi(sd); }
+    kn_set_verbose(flag(argc, argv, "-v") ? 1 : 0);
+    let t0 = clock();
+    let ai = kn_ai_train(d, o);
+    if (ai == null) { println("error:", kn_error()); return 1; }
+    var out = opt(argc, argv, "-o"); if (out == null) { out = "model.knm"; }
+    if (!kn_ai_save(ai, out)) { println("error:", kn_error()); return 1; }
+    println(f"trained '{d->name}': {d->intents->len} intents, {d->slots->len} slots, {kn_domain_example_count(d)} examples in {clock() - t0} s -> {out}");
+    return 0;
+}
+fn cmd_parse(argc: int, argv: **u8) -> int {
+    if (argc < 4) { return usage(); }
+    set_today(argc, argv);
+    let ai = load_ai(argv[2], 0); if (ai == null) { return 1; }
+    attach_kbs(ai, argc, argv);
+    let f = kn_ai_parse(ai, argv[3]);
+    println(kn_frame_json(ai->dom, f));
+    return 0;
+}
+fn cmd_say(argc: int, argv: **u8) -> int {
+    if (argc < 4) { return usage(); }
+    set_today(argc, argv);
+    let ai = load_ai(argv[2], 0); if (ai == null) { return 1; }
+    let v = kn_vals_new();
+    for (i in 4..argc) {
+        let eq = kn_index(argv[i], '=');
+        if (eq > 0 && strncmp(argv[i], "--", 2) != 0) { kn_vals_set(v, kn_trim(kn_dupn(argv[i], eq)), argv[i] + eq + 1); }
+    }
+    let t = kn_nlg_say(ai->dom, argv[3], v);
+    println("template:", t == null ? kn_error() : t);
+    if (ai->gen != null && kn_gen_has_act(ai->gen, argv[3])) {
+        let vs = kn_gen_variants(ai->gen, ai->dom, argv[3], v, 4);
+        for (i in 0..vs->len) { println(i == 0 ? "learned: " : "variant: ", kn_vec_str(vs, i)); }
+    }
+    return 0;
+}
+fn cmd_chat(argc: int, argv: **u8) -> int {
+    if (argc < 3) { return usage(); }
+    let ai = load_ai(argv[2], 0); if (ai == null) { return 1; }
+    attach_kbs(ai, argc, argv);
+    let dl = kn_dialog_new(ai);
+    println(f"KNLPAI chat ({ai->dom->name}). Empty line or 'quit' ends.");
+    loop {
+        let s = input("you> ");
+        if (s == null) { break; }
+        let t = kn_trim(s);
+        if (strlen(t) == 0 || strcmp(t, "quit") == 0) { break; }
+        println("bot>", kn_dialog_say(dl, t));
+    }
+    return 0;
+}
+fn cmd_extract(argc: int, argv: **u8) -> int {
+    if (argc < 3) { return usage(); }
+    set_today(argc, argv);
+    let t = kn_tokenize(argv[2]); let all = kn_extract_all(t, null); let res = kn_resolve(t, all);
+    for (i in 0..res->len) {
+        let e = kn_ent_at(res, i);
+        println(f"{kn_kind_name(e->kind)}\t{e->val}\t'{kn_toks_span(t, e->lo, e->hi)}'\t{e->score}");
+    }
+    if (res->len == 0) { println("(no entities)"); }
+    return 0;
+}
+fn cmd_eval(argc: int, argv: **u8) -> int {
+    if (argc < 3) { return usage(); }
+    let d = kn_domain_load(argv[2]); if (d == null) { println("error:", kn_error()); return 1; }
+    let folds = (argc > 3 && argv[3][0] != '-') ? atoi(argv[3]) : 5; if (folds < 2) { folds = 2; }
+    kn_set_verbose(flag(argc, argv, "-v") ? 1 : 0);
+    let r = kn_eval(d, folds, kn_train_opts());
+    let prec = r->pred_slots > 0 ? r->slot_ok as float / r->pred_slots as float : 0.0;
+    let rec = r->gold_slots > 0 ? r->slot_ok as float / r->gold_slots as float : 0.0;
+    let f1 = prec + rec > 0.0 ? 2.0 * prec * rec / (prec + rec) : 0.0;
+    println(f"{folds}-fold cross validation over {r->n} held-out examples");
+    println(f"  intent accuracy  {r->intent_ok as float / r->n as float}");
+    println(f"  slot precision   {prec}   recall {rec}   F1 {f1}");
+    println("  per intent:                       precision  recall     F1");
+    for (i in 0..r->ni) {
+        let tp = r->tp[i] as float; let p = tp + r->fp[i] as float > 0.0 ? tp / (tp + r->fp[i] as float) : 0.0; let q = tp + r->fn_[i] as float > 0.0 ? tp / (tp + r->fn_[i] as float) : 0.0;
+        println(f"    {kn_dom_intent(d, i)->name}\t{p}\t{q}\t{p + q > 0.0 ? 2.0 * p * q / (p + q) : 0.0}");
+    }
+    var e0 = 0.0; var n0 = 0.0; kn_eval_calibration(r, 1.0, &e0, &n0);
+    let t = kn_fit_temperature(r); var e1 = 0.0; var n1 = 0.0; kn_eval_calibration(r, t, &e1, &n1);
+    println(f"  calibration: expected calibration error {e0} (nll {n0}); with temperature {t}: {e1} (nll {n1})");
+    return 0;
+}
+fn cmd_calibrate(argc: int, argv: **u8) -> int {
+    if (argc < 3) { return usage(); }
+    let d = kn_domain_load(argv[2]); if (d == null) { println("error:", kn_error()); return 1; }
+    let folds = (argc > 3 && argv[3][0] != '-') ? atoi(argv[3]) : 5; if (folds < 2) { folds = 2; }
+    let ai = kn_ai_train(d, kn_train_opts()); if (ai == null) { println("error:", kn_error()); return 1; }
+    let t = kn_ai_calibrate(ai, folds, kn_train_opts());
+    var out = opt(argc, argv, "-o"); if (out == null) { out = "model.knm"; }
+    if (!kn_ai_save(ai, out)) { println("error:", kn_error()); return 1; }
+    println(f"temperature {t} fitted on {folds}-fold held-out examples -> {out}");
+    return 0;
+}
+fn cmd_detect(argc: int, argv: **u8) -> int {
+    if (argc < 3) { return usage(); }
+    kn_force_lang = -1;
+    let l = kn_detect_lang(argv[2]); let ev = kn_detect_evidence; var c: int[7]; kn_script_counts(argv[2], &c[0]);
+    let note = ev == 0 ? "  (nothing showed it: English by default)" : "";
+    println(f"{kn_lang_name(l)}\t{kn_lang_title(l)}\tevidence {ev}{note}");
+    println(f"letters: latin {c[0]} cyrillic {c[1]} arabic {c[2]} devanagari {c[3]} han {c[4]} kana {c[5]}");
+    return 0;
+}
+fn cmd_bench(argc: int, argv: **u8) -> int {
+    if (argc < 3) { return usage(); }
+    let t0 = clock(); let ai = load_ai(argv[2], 0); if (ai == null) { return 1; }
+    attach_kbs(ai, argc, argv);
+    println(f"load/train: {clock() - t0} s");
+    let d = ai->dom; let texts = kn_vec_new();
+    for (i in 0..d->intents->len) { let it = kn_dom_intent(d, i); for (e in 0..it->ex->len) { kn_vec_push(texts, kn_dom_example(it, e)->text as int); } }
+    if (texts->len == 0) { return 0; }
+    let rounds = 20; let t1 = clock();
+    for (r in 0..rounds) { for (i in 0..texts->len) { let f = kn_ai_parse(ai, kn_vec_str(texts, i)); kn_frame_free(f); } }
+    let dt = clock() - t1; let n = rounds * texts->len;
+    println(f"parse: {n} utterances in {dt} s = {dt > 0.0 ? n as float / dt : 0.0} per second");
+    if (ai->kb != null && ai->kb->docs->len > 0) {
+        kn_kb_ready(ai->kb); let t2 = clock(); var q = 0;
+        for (r in 0..rounds) { for (i in 0..ai->kb->docs->len) { let a = kn_kb_answer(ai->kb, kn_kb_doc(ai->kb, i)->title, null, null, 3, 0.25, 0.4, 2); kn_answer_free(a); q++; } }
+        let d2 = clock() - t2; println(f"retrieval: {q} questions over {ai->kb->chunks->len} chunks in {d2} s = {d2 > 0.0 ? q as float / d2 : 0.0} per second");
+    }
+    return 0;
+}
+fn read_questions(path: *u8, qs: *KnVec, ts: *KnVec) -> bool {
+    var n = 0; let src = kn_read_file(path, &n); if (src == null) { return false; }
+    let lines = kn_split(src, '\n', true);
+    for (i in 0..lines->len) {
+        let l = kn_vec_str(lines, i); if (l[0] == '#') { continue; }
+        let tab = kn_index(l, '\t');
+        if (tab < 0) { kn_vec_push(qs, kn_dup(l) as int); kn_vec_push(ts, kn_dup("") as int); }
+        else { kn_vec_push(qs, kn_trim(kn_dupn(l, tab)) as int); kn_vec_push(ts, kn_trim(l + tab + 1) as int); }
+    }
+    return true;
+}
+fn cmd_batch(argc: int, argv: **u8) -> int {
+    if (argc < 4) { return usage(); }
+    let ai = load_ai(argv[2], 0); if (ai == null) { return 1; }
+    var n = 0; let src = kn_read_file(argv[3], &n); if (src == null) { println("error:", kn_error()); return 1; }
+    let lines = kn_split(src, '\n', true);
+    let c = ai->dom->intents->len;
+    var probs: *f32 = null; var where_ = "cpu";
+    #ifndef KN_NO_GPU
+    let ctx = kg_open_best();
+    if (ctx != null) { probs = kn_nlu_batch_gpu(ai->nlu, ctx, lines); where_ = kg_describe(ctx); }
+    #endif
+    if (probs == null) { probs = kn_nlu_batch_cpu(ai->nlu, lines); where_ = "host"; }
+    println(f"{lines->len} utterances scored on: {where_}");
+    for (i in 0..lines->len) {
+        var b = 0; for (k in 1..c) { if (probs[i * c + k] > probs[i * c + b]) { b = k; } }
+        println(f"{kn_dom_intent(ai->dom, b)->name}\t{probs[i * c + b]}\t{kn_vec_str(lines, i)}");
+    }
+    return 0;
+}
+fn cmd_ask(argc: int, argv: **u8) -> int {
+    if (argc < 4) { return usage(); }
+    set_today(argc, argv);
+    let ai = load_ai(argv[2], 0); if (ai == null) { return 1; }
+    attach_kbs(ai, argc, argv);
+    var text = argv[argc - 1];
+    let f = kn_ai_parse(ai, text);
+    println(f"intent: {f->name} ({f->conf})");
+    println(kn_ai_reply_to(ai, f));
+    return 0;
+}
+fn cmd_call(argc: int, argv: **u8) -> int {
+    if (argc < 4) { return usage(); }
+    set_today(argc, argv);
+    let ai = load_ai(argv[2], 0); if (ai == null) { return 1; }
+    println(kn_call_json(ai->dom, kn_ai_parse(ai, argv[3])));
+    return 0;
+}
+fn cmd_kb(argc: int, argv: **u8) -> int {
+    if (argc < 4) { return usage(); }
+    let kb = kn_kb_new(); let n = kn_kb_load(kb, argv[3]);
+    if (n < 0) { println("error: cannot read", argv[3]); return 1; }
+    if (strcmp(argv[2], "info") == 0) {
+        kn_kb_ready(kb);
+        println(f"{kb->docs->len} documents, {kb->chunks->len} chunks, {kb->words->len} distinct terms");
+        for (i in 0..kb->docs->len) { let d = kn_kb_doc(kb, i); println(f"  {d->title}  ({d->mk->len} metadata)"); }
+        return 0;
+    }
+    if (strcmp(argv[2], "search") == 0 && argc >= 5) {
+        let tp = opt(argc, argv, "--top"); let top = tp != null ? atoi(tp) : 3;
+        let hits = kn_kb_search(kb, argv[4], null, null, top);
+        for (i in 0..hits->len) { let h = kn_hit(hits, i); let c = kn_kb_chunk(kb, h->chunk); println(f"{h->score}  [{kn_kb_doc(kb, c->doc)->title}]  {c->text}"); }
+        let a = kn_kb_answer(kb, argv[4], null, null, top, 0.25, 0.4, 2);
+        println(a->found != 0 ? f"answer: {a->text}  (source: {a->title}, coverage {a->coverage})" : "answer: (nothing in the documents covers this)");
+        return 0;
+    }
+    if ((strcmp(argv[2], "eval") == 0 || strcmp(argv[2], "tune") == 0) && argc >= 5) {
+        let qs = kn_vec_new(); let ts = kn_vec_new();
+        if (!read_questions(argv[4], qs, ts)) { println("error: cannot read", argv[4]); return 1; }
+        let ms = opt(argc, argv, "--min-score"); let mc = opt(argc, argv, "--min-cov");
+        var s = ms != null ? atof(ms) : 0.25; var c = mc != null ? atof(mc) : 0.4;
+        if (strcmp(argv[2], "tune") == 0) { var bs = 0.0; var bc = 0.0; let v = kn_kb_tune(kb, qs, ts, &bs, &bc); s = bs; c = bc; println(f"best thresholds for {qs->len} questions: min_score {s}, min_coverage {c} (share of decisions right: {v})"); }
+        let r = kn_kb_eval(kb, qs, ts, s, c);
+        println(f"{r->n} questions ({r->answerable} answerable), min_score {s}, min_coverage {c}");
+        if (r->answerable > 0) { println(f"  document at rank 1: {r->top1 as float / r->answerable as float}   in the top 3: {r->top3 as float / r->answerable as float}   MRR {r->mrr / r->answerable as float}"); }
+        println(f"  answered right {r->answered_ok}, answered wrong {r->answered_wrong}, refused right {r->refused_ok}, refused but answerable {r->refused_missed}");
+        return 0;
+    }
+    return usage();
+}
+fn cmd_kbbatch(argc: int, argv: **u8) -> int {
+    if (argc < 4) { return usage(); }
+    let kb = kn_kb_new(); if (kn_kb_load(kb, argv[2]) < 0) { println("error: cannot read", argv[2]); return 1; }
+    var n = 0; let src = kn_read_file(argv[3], &n); if (src == null) { println("error:", kn_error()); return 1; }
+    let qs = kn_split(src, '\n', true); kn_kb_ready(kb);
+    let N = kb->chunks->len; var dense: *f32 = null; var where_ = "host";
+    #ifndef KN_NO_GPU
+    let ctx = kg_open_best();
+    if (ctx != null) { dense = kn_kb_dense_gpu(kb, ctx, qs); where_ = kg_describe(ctx); }
+    #endif
+    if (dense == null) { dense = kn_kb_dense_cpu(kb, qs); where_ = "host"; }
+    println(f"{qs->len} questions x {N} chunks scored on: {where_}");
+    for (q in 0..qs->len) {
+        var b = 0; for (c in 1..N) { if (dense[q * N + c] > dense[q * N + b]) { b = c; } }
+        println(f"{dense[q * N + b]}\t{kn_kb_doc(kb, kn_kb_chunk(kb, b)->doc)->title}\t{kn_vec_str(qs, q)}");
+    }
+    return 0;
+}
+fn cmd_check(argc: int, argv: **u8) -> int {
+    if (argc < 3) { return usage(); }
+    let d = kn_domain_load(argv[2]);
+    if (d == null) { println("error:", kn_error()); return 1; }
+    let l = kn_domain_lint(d);
+    for (lv in 0..3) {
+        for (i in 0..l->len) { let m = kn_lint_at(l, i); if (m->level == 2 - lv) { println(m->level == 2 ? "error:  " : (m->level == 1 ? "warning:" : "note:   "), m->msg); } }
+    }
+    let e = kn_lint_count(l, 2); let w = kn_lint_count(l, 1);
+    println(f"{argv[2]}: {e} error(s), {w} warning(s), {kn_lint_count(l, 0)} note(s)");
+    return (e > 0 || (w > 0 && flag(argc, argv, "--strict"))) ? 1 : 0;
+}
+fn cmd_info(argc: int, argv: **u8) -> int {
+    if (argc < 3) { return usage(); }
+    let ai = load_ai(argv[2], 0); if (ai == null) { return 1; }
+    let d = ai->dom;
+    println(f"domain {d->name}: {d->intents->len} intents, {d->slots->len} slots, {d->etypes->len} entity types, {d->acts->len} acts, threshold {d->threshold}");
+    for (i in 0..d->intents->len) { let it = kn_dom_intent(d, i); println(f"  intent {it->name}: {it->ex->len} examples, requires {it->req->len}, optional {it->opt->len}"); }
+    println(f"intent network: {ai->nlu->nf} hashed features x {ai->nlu->h} units;  tagger: {ai->nlu->tg->nl} labels;  generator: {ai->gen->cnt->len} counts");
+    return 0;
+}
+
+fn main(argc: int, argv: **u8) -> int {
+    if (argc < 2) { return usage(); }
+    let c = argv[1];
+    if (!set_lang(argc, argv)) { return 2; }
+    if (strcmp(c, "train") == 0) { return cmd_train(argc, argv); }
+    if (strcmp(c, "parse") == 0) { return cmd_parse(argc, argv); }
+    if (strcmp(c, "say") == 0) { return cmd_say(argc, argv); }
+    if (strcmp(c, "chat") == 0) { return cmd_chat(argc, argv); }
+    if (strcmp(c, "extract") == 0) { return cmd_extract(argc, argv); }
+    if (strcmp(c, "eval") == 0) { return cmd_eval(argc, argv); }
+    if (strcmp(c, "batch") == 0) { return cmd_batch(argc, argv); }
+    if (strcmp(c, "ask") == 0) { return cmd_ask(argc, argv); }
+    if (strcmp(c, "call") == 0) { return cmd_call(argc, argv); }
+    if (strcmp(c, "kb") == 0) { return cmd_kb(argc, argv); }
+    if (strcmp(c, "kbbatch") == 0) { return cmd_kbbatch(argc, argv); }
+    if (strcmp(c, "check") == 0) { return cmd_check(argc, argv); }
+    if (strcmp(c, "info") == 0) { return cmd_info(argc, argv); }
+    if (strcmp(c, "detect") == 0) { return cmd_detect(argc, argv); }
+    if (strcmp(c, "calibrate") == 0) { return cmd_calibrate(argc, argv); }
+    if (strcmp(c, "bench") == 0) { return cmd_bench(argc, argv); }
+    if (strcmp(c, "version") == 0) { println("knlpai", KNLPAI_VERSION); return 0; }
+    return usage();
+}

@@ -1,0 +1,31 @@
+// the intent network on every KGPU device must agree with the host
+import "common.kc";
+
+fn main() -> int {
+#ifdef KN_NO_GPU
+    println("built without KGPU: skipped"); return 0;
+#else
+    let d = t_domain("travel.knl"); if (d == null) { return 1; }
+    let ai = kn_ai_train(d, kn_train_opts());
+    let texts = kn_split("book a flight to goa|hello there|cancel flight 6E2|bye now|status of AI202|what is the weather", '|', true);
+    let cpu = kn_nlu_batch_cpu(ai->nlu, texts); let c = ai->nlu->im->c;
+    for (dev in 0..kg_device_count()) {
+        let ctx = kg_open(dev);
+        if (ctx == null) { t_check("open device", false); continue; }
+        println("==", kg_describe(ctx));
+        let gpu = kn_nlu_batch_gpu(ai->nlu, ctx, texts);
+        t_check("batch ran", gpu != null);
+        if (gpu == null) { continue; }
+        var worst = 0.0; var same = true;
+        for (i in 0..texts->len) {
+            var bc = 0; var bg = 0;
+            for (k in 0..c) { let dd = kn_absf(cpu[i * c + k] - gpu[i * c + k]); if (dd > worst) { worst = dd; } if (cpu[i * c + k] > cpu[i * c + bc]) { bc = k; } if (gpu[i * c + k] > gpu[i * c + bg]) { bg = k; } }
+            if (bc != bg) { same = false; }
+        }
+        t_check("probabilities agree (1e-4)", worst < 0.0001);
+        t_check("same intent for every text", same);
+        kg_close(ctx);
+    }
+    return t_done();
+#endif
+}

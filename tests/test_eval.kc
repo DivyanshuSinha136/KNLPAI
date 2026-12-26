@@ -1,0 +1,40 @@
+// evaluation and calibration: per-intent counts, expected calibration error, temperature scaling (saved in the model), retrieval eval and tuning, --lang
+import "common.kc";
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    let d = t_domain("travel.knl"); if (d == null) { return 1; }
+    let r = kn_eval(d, 4, kn_train_opts());
+    var tp = 0; var fp = 0; var fn2 = 0; for (i in 0..r->ni) { tp += r->tp[i]; fp += r->fp[i]; fn2 += r->fn_[i]; }
+    t_check("every held-out example is counted once per intent", tp + fn2 == r->n && tp == r->intent_ok);
+    t_check("a wrong prediction is a miss for one intent and a false alarm for another", fp <= fn2);
+    t_check("held-out probability vectors kept", r->probs->len == r->n && r->gold->len == r->n);
+    var e0 = 0.0; var n0 = 0.0; kn_eval_calibration(r, 1.0, &e0, &n0);
+    t_check("ece is a share", e0 >= 0.0 && e0 <= 1.0 && n0 > 0.0);
+    let t = kn_fit_temperature(r); var e1 = 0.0; var n1 = 0.0; kn_eval_calibration(r, t, &e1, &n1);
+    t_check("the fitted temperature does not make the likelihood worse", t >= 0.4 && t <= 4.0 && n1 <= n0 + 0.000001);
+    // scaling keeps the order and sums to one
+    let p = kn_alloc(6 * 8) as *float; p[0] = 0.7; p[1] = 0.2; p[2] = 0.1; kn_temper(p, 3, 2.0);
+    t_check("temperature softens", p[0] < 0.7 && p[0] > p[1] && p[1] > p[2] && p[0] + p[1] + p[2] > 0.999 && p[0] + p[1] + p[2] < 1.001);
+    p[0] = 0.7; p[1] = 0.2; p[2] = 0.1; kn_temper(p, 3, 1.0); t_check("temperature 1 changes nothing", p[0] == 0.7);
+    // the temperature is part of the saved model
+    let ai = kn_ai_train(d, kn_train_opts()); kn_ai_set_temperature(ai, 1.7);
+    let a = kn_ai_parse(ai, "book a flight to Goa from Pune tomorrow");
+    t_check("save", kn_ai_save(ai, "/tmp/knlpai_cal.knm")); let ai2 = kn_ai_load("/tmp/knlpai_cal.knm"); t_check("load", ai2 != null);
+    if (ai2 != null) { let b = kn_ai_parse(ai2, "book a flight to Goa from Pune tomorrow"); t_check("a reloaded model has the same temperature and confidence", ai2->nlu->temp > 1.69 && ai2->nlu->temp < 1.71 && b->conf > a->conf - 0.0001 && b->conf < a->conf + 0.0001); }
+    // retrieval evaluation and tuning
+    let kb = kn_kb_new(); kn_kb_load(kb, "data/airline_policy.kb"); if (kb->docs->len == 0) { kn_kb_load(kb, "../data/airline_policy.kb"); }
+    let qs = kn_vec_new(); let ts = kn_vec_new();
+    kn_vec_push(qs, "how heavy can my checked baggage be" as int); kn_vec_push(ts, "Baggage allowance" as int);
+    kn_vec_push(qs, "when does the airport counter close for check in" as int); kn_vec_push(ts, "Online check-in" as int);
+    kn_vec_push(qs, "who won the cricket match yesterday" as int); kn_vec_push(ts, "-" as int);
+    let ev = kn_kb_eval(kb, qs, ts, 0.25, 0.4);
+    t_check("answerable questions are found at rank 1", ev->answerable == 2 && ev->top1 == 2 && ev->mrr > 1.99);
+    t_check("the unrelated question is refused", ev->refused_ok == 1 && ev->answered_wrong == 0);
+    var bs = 0.0; var bc = 0.0; let best = kn_kb_tune(kb, qs, ts, &bs, &bc);
+    t_check("tuning finds thresholds that decide all three right", best > 0.99 && bs >= 0.1 && bs <= 0.6 && bc >= 0.1 && bc <= 0.8);
+    // --lang: every text is taken to be in the language
+    kn_force_lang = KL_ES; let l = kn_detect_lang("book a flight"); t_check("forced language", l == KL_ES && kn_detect_evidence > 0); kn_force_lang = -1;
+    t_check("detection is back", kn_detect_lang("book a flight") == KL_EN);
+    return t_done();
+}

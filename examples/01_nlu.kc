@@ -1,0 +1,17 @@
+// 01_nlu -- text to slots.   kcs run examples/01_nlu.kc
+import "../knlpai.kc";
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13);                              // so "tomorrow" and "next friday" are the same on every run
+    let dom = kn_domain_load("data/travel.knl");
+    if (dom == null) { println("error:", kn_error()); return 1; }
+    let ai = kn_ai_train(dom, kn_train_opts());
+    let lines = kn_split("book 2 tickets from bengaluru to new york on march 3rd in business class|fly me from London to dilli tomorrow at 7 pm, budget 400 dollars|goa to jaipur next friday|is flight 6E451 on time|thanks a lot", '|', true);
+    for (i in 0..lines->len) {
+        let f = kn_ai_parse(ai, kn_vec_str(lines, i));
+        println(f"\n\"{f->text}\"\n  intent {f->name} ({f->conf})");
+        for (k in 0..f->slots->len) { let s = kn_frame_slot(f, k); println(f"  {s->name} = {s->value}    <- '{s->raw}'"); }
+        if (f->missing->len > 0) { println("  still missing:", kn_vec_str(f->missing, 0)); }
+    }
+    return 0;
+}

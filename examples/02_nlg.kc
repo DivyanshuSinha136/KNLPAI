@@ -1,0 +1,20 @@
+// 02_nlg -- slots to text: templates and the learned generator.   kcs run examples/02_nlg.kc
+import "../knlpai.kc";
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    let dom = kn_domain_load("data/travel.knl");
+    let ai = kn_ai_train(dom, kn_train_opts());
+    let v = kn_vals_new();
+    kn_vals_set(v, "from", "Pune"); kn_vals_set(v, "to", "Dubai"); kn_vals_set(v, "date", "2027-01-08"); kn_vals_set(v, "passengers", "2"); kn_vals_set(v, "time", "09:15");
+    println("templates:");
+    for (s in 0..3) { kn_nlg_set_seed(s); println("  ", kn_nlg_say(dom, "book_flight", v)); }
+    println("learned generator (best, then samples):");
+    let w = kn_vals_new(); kn_vals_set(w, "from", "Pune"); kn_vals_set(w, "to", "Dubai"); kn_vals_set(w, "date", "2027-01-08");
+    let vs = kn_gen_variants(ai->gen, dom, "book_flight", w, 4);
+    for (i in 0..vs->len) { println("  ", kn_vec_str(vs, i)); }
+    println("a template written inline:");
+    let x = kn_vals_new(); kn_vals_set(x, "n", "3"); kn_vals_set(x, "date", "2026-12-24");
+    println("  ", kn_render(dom, "Your {n:words} {n:noun=ticket} will be ready on {date}.", x));
+    return 0;
+}

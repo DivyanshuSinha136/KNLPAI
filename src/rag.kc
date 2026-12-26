@@ -1,0 +1,451 @@
+// rag.kc -- retrieval-augmented answers.  A knowledge base (documents with a title and metadata) is cut into chunks and indexed twice:
+// BM25 over stemmed terms, and a 256-dimensional hashed embedding (signed feature hashing of terms and character trigrams, so a misspelling
+// still lands near the right chunk).  A search mixes both, can boost and filter by the slots the NLU found, and an answer is built by
+// extractive generation: the sentences of the best chunks that match the question best, with their source -- or a refusal when nothing
+// scores above the threshold.  Every word of an answer comes from the knowledge base.
+//
+// Knowledge base file (.kb): documents separated by a line "---"; optional "key: value" header lines (title: sets the title, the others are
+// metadata such as "topic: baggage"), a blank line, then the text.   Author: Divyanshu Sinha (MIT License)
+import "rag_lang.kc";
+
+const KN_DIM = 256;
+
+struct KnDoc { title: *u8, mk: *KnVec, mv: *KnVec, text: *u8 }
+struct KnChunk { doc: int, text: *u8, len: int, tids: *KnVec, tfs: *KnVec }
+struct KnKb { docs: *KnVec, chunks: *KnVec, vocab: *KnMap, words: *KnVec, post: *KnVec, df: *KnVec, avglen: float, emb: *f32, built: int, max_words: int, dlang: int }
+struct KnHit { chunk: int, score: float, bm25: float, dense: float }
+struct KnAnswer { text: *u8, title: *u8, doc: int, score: float, coverage: float, nhits: int, found: int, sources: *KnVec, query: *u8 }
+
+var kn_stop: *KnMap;
+fn kn_is_stop(w: *u8) -> bool {
+    if (kn_stop == null) {
+        kn_stop = kn_map_new();
+        let list = kn_split("much many a an the and or but if of to in on at by for with from as is are was were be been being am do does did have has had i me my we our you your he she it its they them their this that these those there here what which who whom whose when where why how can could should would will shall may might must not no yes so than then too very just also about into over under up down out off again any some such only own same both each few more most other s t don doesn didn isn aren wasn weren won wouldn couldn shouldn please tell give show want need like get got let know say", ' ', true);
+        // the list above is separated by spaces; kn_split by ' ' yields every word
+        for (i in 0..list->len) { kn_map_put(kn_stop, kn_vec_str(list, i), 1); }
+    }
+    return kn_map_has(kn_stop, w);
+}
+/// a light stemmer (plural, -ing, -ed, -ation, a final e, a doubled final letter): cancel / cancelled / cancellation all become "cancel"
+fn kn_stem(w: *u8) -> *u8 {
+    var r = kn_dup(w); var n = strlen(r);
+    if (n > 4 && kn_ends(r, "ies")) { r[n - 3] = 'y'; r[n - 2] = 0; n = n - 2; }
+    else if (n > 4 && kn_ends(r, "es") && (r[n - 3] == 's' || r[n - 3] == 'x' || r[n - 3] == 'z' || (r[n - 3] == 'h' && (r[n - 4] == 'c' || r[n - 4] == 's')))) { r[n - 2] = 0; n = n - 2; }
+    else if (n > 3 && r[n - 1] == 's' && r[n - 2] != 's' && r[n - 2] != 'u') { r[n - 1] = 0; n = n - 1; }
+    if (n > 9 && kn_ends(r, "ation")) { r[n - 5] = 0; n = n - 5; }
+    else if (n > 5 && kn_ends(r, "ing")) { r[n - 3] = 0; n = n - 3; }
+    else if (n > 4 && kn_ends(r, "ed")) { r[n - 2] = 0; n = n - 2; }
+    if (n > 5 && r[n - 1] == 'e') { r[n - 1] = 0; n = n - 1; }
+    if (n >= 5 && r[n - 1] == r[n - 2] && kn_isalpha(r[n - 1])) { r[n - 1] = 0; n = n - 1; }
+    return r;
+}
+/// the language that words in the Latin script are stemmed as when a text has no evidence of its own (a short question): the one the knowledge base is mostly in
+var kn_terms_hint: int = -1;
+/// the index terms of a text: stemmed words and numbers, without stop words (duplicates kept, in order).  Chinese and Japanese give character bigrams.
+fn kn_terms(text: *u8) -> *KnVec {
+    let lang0 = kn_detect_lang(text); let ev = kn_detect_evidence;
+    let ll = (ev > 0 || kn_terms_hint < 0) ? lang0 : kn_terms_hint;
+    let t = kn_tokenize_lang(text, lang0); let out = kn_vec_new();
+    var i = 0;
+    while (i < t->n) {
+        let k = t->kind[i];
+        if (k != KN_T_WORD && k != KN_T_NUM) { i++; continue; }
+        let w = kn_tok(t, i);
+        if (k == KN_T_WORD && kn_word_script(w) == KS_CJK) {
+            let sb = kn_sb_new(); var j = i;
+            while (j < t->n && t->kind[j] == KN_T_WORD && kn_word_script(kn_tok(t, j)) == KS_CJK && (j == i || t->lo[j] == t->hi[j - 1])) { kn_sb_s(sb, kn_tok(t, j)); j++; }
+            kn_cjk_terms(sb->p, out); kn_free(sb->p); kn_free(sb as *u8);
+            i = j; continue;
+        }
+        let sc = k == KN_T_WORD ? kn_word_script(w) : KS_LATIN;
+        let sl = sc == KS_CYR ? KL_RU : (sc == KS_ARAB ? KL_AR : (sc == KS_DEVA ? KL_HI : ll));
+        if (k == KN_T_WORD && ((sl == KL_EN ? kn_is_stop(w) : kn_is_stop_l(sl, w)) || kn_utf8_count(w) < 2)) { i++; continue; }
+        kn_vec_push(out, (k == KN_T_WORD ? kn_stem_l(sl, w) : kn_dup(w)) as int);
+        i++;
+    }
+    kn_toks_free(t);
+    return out;
+}
+
+// ---------------------------------------------------------------- the knowledge base
+fn kn_kb_new() -> *KnKb {
+    kn_is_stop("a"); kn_stop_init();                    // the stop-word maps are created here, never inside an arena scope
+    let kb = kn_alloc(sizeof(KnKb)) as *KnKb;
+    kb->docs = kn_vec_new(); kb->chunks = kn_vec_new(); kb->vocab = kn_map_new(); kb->words = kn_vec_new(); kb->post = kn_vec_new(); kb->df = kn_vec_new(); kb->max_words = 60;
+    return kb;
+}
+fn kn_kb_doc(kb: *KnKb, i: int) -> *KnDoc { return kb->docs->p[i] as *KnDoc; }
+fn kn_kb_chunk(kb: *KnKb, i: int) -> *KnChunk { return kb->chunks->p[i] as *KnChunk; }
+fn kn_maxf(a: float, b: float) -> float { return a > b ? a : b; }
+/// does the title or a metadata value of the document contain this (stemmed) term?
+fn kn_doc_mentions(doc: *KnDoc, term: *u8) -> bool {
+    let tt = kn_terms(doc->title);
+    for (i in 0..tt->len) { if (kn_eq(kn_vec_str(tt, i), term)) { return true; } }
+    for (k in 0..doc->mv->len) { let mt = kn_terms(kn_vec_str(doc->mv, k)); for (i in 0..mt->len) { if (kn_eq(kn_vec_str(mt, i), term)) { return true; } } }
+    return false;
+}
+fn kn_doc_meta(doc: *KnDoc, key: *u8) -> *u8 { for (i in 0..doc->mk->len) { if (kn_eqi(kn_vec_str(doc->mk, i), key)) { return kn_vec_str(doc->mv, i); } } return null; }
+
+/// add a document.  The index is (re)built on the next search.
+fn kn_kb_add(kb: *KnKb, title: *u8, text: *u8) -> *KnDoc {
+    let d = kn_alloc(sizeof(KnDoc)) as *KnDoc; d->title = kn_dup(title); d->text = kn_dup(text); d->mk = kn_vec_new(); d->mv = kn_vec_new();
+    kn_vec_push(kb->docs, d as int); kb->built = 0;
+    return d;
+}
+fn kn_kb_set_meta(d: *KnDoc, key: *u8, value: *u8) { kn_vec_push(d->mk, kn_lower(key) as int); kn_vec_push(d->mv, kn_dup(value) as int); }
+
+fn kn_is_header(line: *u8) -> bool {
+    let c = kn_index(line, ':');
+    if (c <= 0 || c > 20) { return false; }
+    for (i in 0..c) { let ch = line[i]; if (!(kn_isalnum(ch) || ch == '_' || ch == ' ' || ch == '-')) { return false; } }
+    return line[c + 1] == ' ' || line[c + 1] == 0;
+}
+fn kn_kb_flush(kb: *KnKb, lines: *KnVec) {
+    var i = 0; let n = lines->len;
+    while (i < n && strlen(kn_vec_str(lines, i)) == 0) { i++; }
+    if (i >= n) { return; }
+    let d = kn_kb_add(kb, "", "");
+    var title: *u8 = null;
+    while (i < n && kn_is_header(kn_vec_str(lines, i))) {
+        let line = kn_vec_str(lines, i); let c = kn_index(line, ':');
+        let key = kn_trim(kn_dupn(line, c)); let val = kn_trim(line + c + 1);
+        if (kn_eqi(key, "title")) { title = val; } else { kn_kb_set_meta(d, key, val); }
+        i++;
+    }
+    while (i < n && strlen(kn_vec_str(lines, i)) == 0) { i++; }
+    let sb = kn_sb_new();
+    for (k in i..n) { kn_sb_s(sb, kn_vec_str(lines, k)); kn_sb_c(sb, '\n'); }
+    kn_free(d->text); d->text = kn_sb_take(sb);
+    if (title == null) {
+        var first = d->text; while (first[0] == '\n') { first++; }
+        let nl = kn_index(first, '\n'); var cut = kn_min(nl < 0 ? strlen(first) : nl, 60); while (cut > 0 && (first[cut] & 0xC0) == 0x80) { cut--; }
+        title = strlen(first) > 0 ? kn_dupn(first, cut) : sprintf("Document %d", kb->docs->len);
+    }
+    kn_free(d->title); d->title = title;
+}
+/// add the documents of a .kb text; returns how many were added
+fn kn_kb_parse(kb: *KnKb, text: *u8) -> int {
+    let before = kb->docs->len;
+    let lines = kn_split(text, '\n', false); let cur = kn_vec_new();
+    for (i in 0..lines->len) {
+        let l = kn_vec_str(lines, i);
+        if (kn_eq(l, "---")) { kn_kb_flush(kb, cur); cur = kn_vec_new(); } else { kn_vec_push(cur, l as int); }
+    }
+    kn_kb_flush(kb, cur);
+    return kb->docs->len - before;
+}
+fn kn_kb_load(kb: *KnKb, path: *u8) -> int {
+    var n = 0; let src = kn_read_file(path, &n);
+    if (src == null) { return -1; }
+    let c = kn_kb_parse(kb, src); kn_free(src); return c;
+}
+
+fn kn_words_in(s: *u8) -> int {
+    var n = 0; var inw = false; var cjk = 0; var i = 0; var cp = 0;
+    while (s[i] != 0) {
+        if (kn_isspace(s[i])) { inw = false; i++; continue; }
+        if (!inw) { inw = true; n++; }
+        if (s[i] >= 0x80) { let l = kn_utf8_next(s, i, &cp); if (kn_cp_script(cp) == KS_CJK) { cjk++; } i = i + l; } else { i++; }
+    }
+    return n + cjk / 2;            // Chinese and Japanese have no spaces: two characters count as a word
+}
+fn kn_kb_add_chunk(kb: *KnKb, doc: int, sents: *KnVec) {
+    if (sents->len == 0) { return; }
+    let sb = kn_sb_new();
+    for (i in 0..sents->len) { if (i > 0) { kn_sb_c(sb, ' '); } kn_sb_s(sb, kn_vec_str(sents, i)); }
+    let c = kn_alloc(sizeof(KnChunk)) as *KnChunk; c->doc = doc; c->text = kn_sb_take(sb); c->tids = kn_vec_new(); c->tfs = kn_vec_new();
+    kn_vec_push(kb->chunks, c as int);
+}
+fn kn_term_id(kb: *KnKb, w: *u8, create: bool) -> int {
+    let id = kn_map_get(kb->vocab, w, -1);
+    if (id >= 0 || !create) { return id; }
+    let nid = kb->words->len; kn_map_put(kb->vocab, w, nid); kn_vec_push(kb->words, kn_dup(w) as int);
+    kn_vec_push(kb->post, kn_vec_new() as int); kn_vec_push(kb->df, 0);
+    return nid;
+}
+fn kn_idf(kb: *KnKb, tid: int) -> float {
+    let n = kb->chunks->len as float; let df = tid >= 0 ? kb->df->p[tid] as float : 0.0;
+    return log(1.0 + (n - df + 0.5) / (df + 0.5));
+}
+
+fn kn_embed_add(out: *f32, key: *u8, w: float) {
+    let h = kn_hash(key); let idx = h % KN_DIM; let sg = ((h >> 17) & 1) == 1 ? 1.0 : -1.0;
+    out[idx] += sg * w;
+}
+fn kn_embed_norm(out: *f32) { var s = 0.0; for (i in 0..KN_DIM) { s += out[i] * out[i]; } s = sqrt(s); if (s > 0.0) { for (i in 0..KN_DIM) { out[i] = out[i] / s; } } }
+/// the embedding of a weighted term list: each term and its character trigrams are hashed into KN_DIM signed buckets
+fn kn_embed_terms(terms: *KnVec, weights: *float) -> *f32 {
+    let out = kn_alloc(KN_DIM * 4) as *f32;
+    for (i in 0..terms->len) {
+        let w = kn_vec_str(terms, i); let wt = weights[i];
+        kn_embed_add(out, w, wt);
+        let pw = kn_cat(kn_cat("<", w), ">"); let grams = kn_vec_new(); kn_cp_grams(pw, 3, grams);
+        for (a in 0..grams->len) { kn_embed_add(out, kn_vec_str(grams, a), 0.3 * wt); }
+        kn_vec_free_deep(grams); kn_free(pw);
+    }
+    kn_embed_norm(out);
+    return out;
+}
+
+/// chunk every document and build the BM25 postings and the embeddings (done automatically before a search)
+fn kn_kb_build(kb: *KnKb) {
+    kb->chunks = kn_vec_new(); kb->vocab = kn_map_new(); kb->words = kn_vec_new(); kb->post = kn_vec_new(); kb->df = kn_vec_new();
+    for (di in 0..kb->docs->len) {
+        let d = kn_kb_doc(kb, di);
+        // paragraphs -> sentences -> chunks of at most max_words words, the last sentence repeated at the start of the next chunk
+        let lines = kn_split(d->text, '\n', false); let para = kn_sb_new(); var paras = kn_vec_new();
+        for (i in 0..lines->len + 1) {
+            if (i == lines->len || strlen(kn_vec_str(lines, i)) == 0) { if (para->len > 0) { kn_vec_push(paras, kn_sb_take(para) as int); para = kn_sb_new(); } }
+            else { if (para->len > 0) { kn_sb_c(para, ' '); } kn_sb_s(para, kn_vec_str(lines, i)); }
+        }
+        for (pi in 0..paras->len) {
+            var sents = kn_sentences(kn_vec_str(paras, pi)); if (sents->len == 0) { continue; }
+            var cur = kn_vec_new(); var words = 0;
+            for (si in 0..sents->len) {
+                let s = kn_vec_str(sents, si); let w = kn_words_in(s);
+                if (cur->len > 0 && words + w > kb->max_words) {
+                    kn_kb_add_chunk(kb, di, cur);
+                    let last = cur->p[cur->len - 1];
+                    cur = kn_vec_new();
+                    if (kn_words_in(last as *u8) + w <= kb->max_words && sents->len > 1) { kn_vec_push(cur, last); words = kn_words_in(last as *u8); } else { words = 0; }
+                }
+                kn_vec_push(cur, s as int); words = words + w;
+            }
+            kn_kb_add_chunk(kb, di, cur);
+        }
+    }
+    // the language the knowledge base is mostly in (for short texts without evidence of their own)
+    let votes = kn_alloc(KL_COUNT * 8) as *int;
+    for (ci in 0..kb->chunks->len) { let l = kn_detect_lang(kn_kb_chunk(kb, ci)->text); if (kn_detect_evidence > 0) { votes[l]++; } }
+    kb->dlang = 0; for (l in 1..KL_COUNT) { if (votes[l] > votes[kb->dlang]) { kb->dlang = l; } }
+    kn_free(votes as *u8); kn_terms_hint = kb->dlang;
+    // term statistics and postings
+    var total = 0;
+    for (ci in 0..kb->chunks->len) {
+        let c = kn_kb_chunk(kb, ci); let terms = kn_terms(c->text); c->len = terms->len; total = total + terms->len;
+        let tf = kn_map_new();
+        for (k in 0..terms->len) { kn_map_add(tf, kn_vec_str(terms, k), 1); }
+        for (k in 0..tf->cap) {
+            if (tf->keys[k] == 0) { continue; }
+            let tid = kn_term_id(kb, tf->keys[k] as *u8, true);
+            kn_vec_push(c->tids, tid); kn_vec_push(c->tfs, tf->vals[k]);
+            let pl = kb->post->p[tid] as *KnVec; kn_vec_push(pl, ci); kn_vec_push(pl, tf->vals[k]); kb->df->p[tid]++;
+        }
+        kn_vec_free_deep(terms);
+    }
+    kb->avglen = kb->chunks->len > 0 ? total as float / kb->chunks->len as float : 1.0;
+    if (kb->avglen < 1.0) { kb->avglen = 1.0; }
+    // embeddings, weighted by tf-idf
+    kb->emb = kn_alloc((kb->chunks->len + 1) * KN_DIM * 4) as *f32;
+    for (ci in 0..kb->chunks->len) {
+        let c = kn_kb_chunk(kb, ci); let terms = kn_vec_new(); let wts = kn_alloc((c->tids->len + 1) * 8) as *float;
+        for (k in 0..c->tids->len) { kn_vec_push(terms, kb->words->p[c->tids->p[k]]); wts[k] = (1.0 + log(c->tfs->p[k] as float)) * kn_idf(kb, c->tids->p[k]); }
+        let e = kn_embed_terms(terms, wts);
+        for (k in 0..KN_DIM) { kb->emb[ci * KN_DIM + k] = e[k]; }
+        kn_free(e as *u8); kn_free(wts as *u8); kn_vec_free(terms);
+    }
+    kb->built = 1;
+}
+fn kn_kb_ready(kb: *KnKb) { if (kb->built == 0) { kn_kb_build(kb); } }
+
+// ---------------------------------------------------------------- searching
+/// the query as unique weighted terms: the question's own (weight 1), the extra terms from slots (1.5), misspelt terms replaced by a close vocabulary term
+fn kn_query_terms(kb: *KnKb, query: *u8, extra: *KnVec, wout: *KnVec) -> *KnVec {
+    let out = kn_vec_new(); let q = kn_terms(query);
+    for (i in 0..q->len + 1) {
+        var ts = i < q->len ? q : null; var w = 1.0; var term: *u8 = null;
+        if (i < q->len) { term = kn_vec_str(q, i); }
+        if (term == null || ts == null) { break; }
+        if (kn_vec_find(out, term) >= 0) { continue; }
+        kn_vec_push(out, kn_dup(term) as int); kn_vec_push(wout, (w * 100.0) as int);
+    }
+    if (extra != null) {
+        for (e in 0..extra->len) {
+            let et = kn_terms(kn_vec_str(extra, e));
+            for (k in 0..et->len) {
+                let t = kn_vec_str(et, k); let at = kn_vec_find(out, t);
+                if (at >= 0) { if (wout->p[at] < 150) { wout->p[at] = 150; } } else { kn_vec_push(out, kn_dup(t) as int); kn_vec_push(wout, 150); }
+            }
+        }
+    }
+    return out;
+}
+/// a vocabulary term within edit distance 1 (2 for long words) of `w`, or null
+fn kn_near_term(kb: *KnKb, w: *u8) -> *u8 {
+    let n = kn_utf8_count(w); if (n < 5 || kn_word_script(w) == KS_CJK) { return null; }
+    let lim = n >= 9 ? 2 : 1; var best: *u8 = null; var bd = lim + 1;
+    for (i in 0..kb->words->len) { let d = kn_editdist_cp(w, kn_vec_str(kb->words, i), lim); if (d < bd) { bd = d; best = kn_vec_str(kb->words, i); } }
+    return best;
+}
+
+/// the best chunks for a question.  `extra`: strings from slots that sharpen the query; `filters`: metadata key -> wanted value (a chunk of a
+/// document with another value is demoted, one with the same value is promoted).  Returns KnHit pointers, best first (at most `top`).
+fn kn_kb_search_in(kb: *KnKb, query: *u8, extra: *KnVec, filters: *KnVals, top: int) -> *KnVec {
+    let hits = kn_vec_new(); let N = kb->chunks->len; kn_terms_hint = kb->dlang;
+    if (N == 0) { return hits; }
+    let qw = kn_vec_new(); let qt = kn_query_terms(kb, query, extra, qw);
+    let scores = kn_alloc(N * 8) as *float; let dense = kn_alloc(N * 8) as *float;
+    let k1 = 1.5; let b = 0.75;
+    // BM25 over the terms (a term that is not in the vocabulary is replaced by a near one)
+    let eterms = kn_vec_new(); let ew = kn_alloc((qt->len + 1) * 8) as *float;
+    for (i in 0..qt->len) {
+        let t = kn_vec_str(qt, i); let w = wout_(qw, i);
+        kn_vec_push(eterms, t as int); ew[eterms->len - 1] = w;
+        var tid = kn_term_id(kb, t, false);
+        if (tid < 0) { let near = kn_near_term(kb, t); if (near != null) { tid = kn_term_id(kb, near, false); } }
+        if (tid < 0) { continue; }
+        let idf = kn_idf(kb, tid); let pl = kb->post->p[tid] as *KnVec;
+        var k = 0;
+        while (k < pl->len) {
+            let ci = pl->p[k]; let tf = pl->p[k + 1] as float; let len = kn_kb_chunk(kb, ci)->len as float;
+            scores[ci] += w * idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * len / kb->avglen));
+            k = k + 2;
+        }
+    }
+    var mx = 0.0; for (i in 0..N) { if (scores[i] > mx) { mx = scores[i]; } }
+    // dense
+    let wts = kn_alloc((eterms->len + 1) * 8) as *float;
+    for (i in 0..eterms->len) { let tid = kn_term_id(kb, kn_vec_str(eterms, i), false); wts[i] = ew[i] * kn_idf(kb, tid); }
+    let qe = kn_embed_terms(eterms, wts);
+    for (ci in 0..N) { var s = 0.0; for (k in 0..KN_DIM) { s += qe[k] * kb->emb[ci * KN_DIM + k]; } dense[ci] = s < 0.0 ? 0.0 : s; }
+    for (ci in 0..N) {
+        let bn = mx > 0.0 ? scores[ci] / mx : 0.0;
+        var f = 0.65 * bn + 0.35 * dense[ci];
+        if (mx == 0.0) { f = 0.35 * dense[ci]; }
+        if (filters != null) {
+            let doc = kn_kb_doc(kb, kn_kb_chunk(kb, ci)->doc);
+            for (k in 0..filters->names->len) {
+                let have = kn_doc_meta(doc, kn_vec_str(filters->names, k));
+                if (have == null) { continue; }
+                if (kn_eqi(have, kn_vec_str(filters->vals, k))) { f = f + 0.15; } else { f = f * 0.4; }
+            }
+        }
+        scores[ci] = f * 1.0; if (f < 0.0) { scores[ci] = 0.0; }
+    }
+    // the best `top`, by repeated selection
+    let taken = kn_alloc(N * 8) as *int;
+    for (r in 0..kn_min(top, N)) {
+        var bi = -1; for (ci in 0..N) { if (taken[ci] == 0 && (bi < 0 || scores[ci] > scores[bi])) { bi = ci; } }
+        if (bi < 0 || scores[bi] <= 0.0) { break; }
+        taken[bi] = 1;
+        let h = kn_alloc(sizeof(KnHit)) as *KnHit; h->chunk = bi; h->score = scores[bi]; h->dense = dense[bi]; h->bm25 = 0.0;
+        kn_vec_push(hits, h as int);
+    }
+    kn_free(scores as *u8); kn_free(dense as *u8); kn_free(taken as *u8); kn_free(wts as *u8); kn_free(ew as *u8); kn_free(qe as *u8);
+    return hits;
+}
+/// the best chunks for a question (KnHit pointers, best first).  Free with kn_hits_free.
+fn kn_kb_search(kb: *KnKb, query: *u8, extra: *KnVec, filters: *KnVals, top: int) -> *KnVec {
+    kn_kb_ready(kb);
+    kn_arena_begin();
+    let tmp = kn_kb_search_in(kb, query, extra, filters, top);
+    let d = kn_arena_pause(); let out = kn_vec_new();
+    for (i in 0..tmp->len) { let h = kn_alloc(sizeof(KnHit)) as *KnHit; memcpy(h as *u8, tmp->p[i] as *u8, sizeof(KnHit)); kn_vec_push(out, h as int); }
+    kn_arena_resume(d); kn_arena_end();
+    return out;
+}
+fn kn_hits_free(v: *KnVec) { if (v == null) { return; } for (i in 0..v->len) { kn_free(v->p[i] as *u8); } kn_vec_free(v); }
+fn kn_answer_free(a: *KnAnswer) { if (a == null) { return; } kn_free(a->text); kn_free(a->title); kn_free(a->query); kn_vec_free_deep(a->sources); kn_free(a as *u8); }
+fn wout_(w: *KnVec, i: int) -> float { return w->p[i] as float / 100.0; }
+fn kn_hit(v: *KnVec, i: int) -> *KnHit { return v->p[i] as *KnHit; }
+
+/// the sentences of the best chunks that answer the question best, with the source.  `found` is 0 when nothing scored `min_score`.
+fn kn_kb_answer(kb: *KnKb, query: *u8, extra: *KnVec, filters: *KnVals, top: int, min_score: float, min_cov: float, max_sent: int) -> *KnAnswer {
+    kn_kb_ready(kb);
+    let a = kn_alloc(sizeof(KnAnswer)) as *KnAnswer; a->sources = kn_vec_new(); a->query = kn_dup(query); a->text = kn_dup(""); a->title = kn_dup(""); a->doc = -1;
+    kn_arena_begin();
+    kn_kb_answer_in(kb, query, extra, filters, top, min_score, min_cov, max_sent, a);
+    kn_arena_end();
+    return a;
+}
+/// the work of kn_kb_answer, inside an arena scope: everything stored into `a` is copied to the heap
+fn kn_kb_answer_in(kb: *KnKb, query: *u8, extra: *KnVec, filters: *KnVals, top: int, min_score: float, min_cov: float, max_sent: int, a: *KnAnswer) {
+    kn_terms_hint = kb->dlang;
+    let hits = kn_kb_search_in(kb, query, extra, filters, kn_max(top, 1));
+    a->nhits = hits->len;
+    if (hits->len == 0) { return; }
+    let best = kn_hit(hits, 0); a->score = best->score;
+    if (best->score < min_score) { return; }
+    // score the sentences of the top chunks against the question
+    let qw = kn_vec_new(); let qt = kn_query_terms(kb, query, extra, qw);
+    let qset = kn_map_new(); let ownw = kn_map_new(); { let ot0 = kn_terms(query); for (i in 0..ot0->len) { kn_map_put(ownw, kn_vec_str(ot0, i), 1); } }
+    for (i in 0..qt->len) {
+        var t = kn_vec_str(qt, i);
+        if (kn_term_id(kb, t, false) < 0) { let near = kn_near_term(kb, t); if (near != null) { t = near; } }
+        kn_map_put(qset, t, kn_map_has(ownw, kn_vec_str(qt, i)) ? 100 : 40);       // a term that only came from a slot counts less than the user's own words
+    }
+    var bs = -1.0; var bchunk = 0; var bsents: *KnVec = null; var bscores: *float = null;
+    for (hi in 0..kn_min(hits->len, 3)) {
+        let h = kn_hit(hits, hi); let c = kn_kb_chunk(kb, h->chunk);
+        let sents = kn_sentences(c->text); let sc = kn_alloc((sents->len + 1) * 8) as *float; var top_s = 0.0;
+        for (si in 0..sents->len) {
+            let st = kn_terms(kn_vec_str(sents, si)); var s = 0.0; let seen = kn_map_new();
+            for (k in 0..st->len) {
+                let t = kn_vec_str(st, k);
+                if (kn_map_has(qset, t) && !kn_map_has(seen, t)) { kn_map_put(seen, t, 1); s += (kn_map_get(qset, t, 100) as float / 100.0) * kn_idf(kb, kn_term_id(kb, t, false)); }
+            }
+            s = s / (1.0 + 0.08 * st->len as float);
+            if (si == 0) { s = s + 0.02; }
+            sc[si] = s; if (s > top_s) { top_s = s; }
+        }
+        let chunk_score = top_s * (0.5 + h->score);
+        if (chunk_score > bs) { bs = chunk_score; bchunk = h->chunk; bsents = sents; bscores = sc; }
+    }
+    let c = kn_kb_chunk(kb, bchunk); let doc = kn_kb_doc(kb, c->doc);
+    // coverage: the share of the question's content (weighted by rarity) that the chosen chunk contains; a term the knowledge base has
+    // never seen counts for half of the rarest one, so a question about something it does not know is refused instead of matched on a stray word
+    var have = 0.0; var total = 0.0; var matched_extras = 0; var slot_support = false; var unknown_masses = kn_vec_new();
+    let own = kn_map_new(); let ot = kn_terms(query); for (i in 0..ot->len) { kn_map_put(own, kn_vec_str(ot, i), 1); }
+    for (i in 0..qt->len) {
+        let qtm = kn_vec_str(qt, i); var tid = kn_term_id(kb, qtm, false);
+        if (tid < 0) { let near = kn_near_term(kb, qtm); if (near != null) { tid = kn_term_id(kb, near, false); } }
+        let w = qw->p[i] as float / 100.0; var mass = 0.0;
+        if (tid < 0) { mass = w * 0.5 * kn_idf(kb, -1); } else { mass = w * kn_idf(kb, tid); }
+        total += mass;
+        var inchunk = false;
+        if (tid >= 0) { for (k in 0..c->tids->len) { if (c->tids->p[k] == tid) { inchunk = true; break; } } }
+        let from_slot = qw->p[i] > 100;
+        // a slot-derived term is also confirmed by the document's title and metadata (the baggage chunk may only say "cabin bag")
+        if (!inchunk && from_slot && tid >= 0 && kn_doc_mentions(doc, qtm)) { inchunk = true; }
+        if (inchunk) { have += mass; if (from_slot) { slot_support = true; if (!kn_map_has(own, qtm)) { matched_extras++; } } }
+        else if (tid < 0 && kn_map_has(own, qtm)) { kn_vec_push(unknown_masses, (mass * 1000.0) as int); }
+    }
+    // a slot-derived term that the chunk contains explains a word of the question the knowledge base does not know ("luggage" -> baggage)
+    for (k in 0..kn_min(matched_extras, unknown_masses->len)) { total -= unknown_masses->p[k] as float / 1000.0; }
+    a->coverage = total > 0.0 ? have / total : 0.0;
+    // in a domain (extra is given) with no slot confirming that the question is about something in the documents, most of its words have to be found
+    if (a->coverage < (slot_support || extra == null ? min_cov : kn_maxf(min_cov, 0.75))) { return; }
+    var bi = 0; var bv = -1.0;
+    for (si in 0..bsents->len) { if (bscores[si] > bv) { bv = bscores[si]; bi = si; } }
+    // the best sentence plus any other that is nearly as good, in reading order
+    let pick = kn_alloc((bsents->len + 1) * 8) as *int; var np = 0;
+    for (si in 0..bsents->len) { if (si == bi || (bv > 0.0 && bscores[si] >= 0.6 * bv && np + 1 < max_sent)) { pick[si] = 1; np++; } }
+    let sb = kn_sb_new();
+    for (si in 0..bsents->len) { if (pick[si] != 0) { if (sb->len > 0) { kn_sb_c(sb, ' '); } kn_sb_s(sb, kn_vec_str(bsents, si)); } }
+    kn_heap_set(&a->text, sb->p); kn_heap_set(&a->title, doc->title); a->doc = c->doc; a->found = 1;
+    for (hi in 0..hits->len) {
+        let t = kn_kb_doc(kb, kn_kb_chunk(kb, kn_hit(hits, hi)->chunk)->doc)->title;
+        if (kn_hit(hits, hi)->score >= 0.6 * best->score && kn_vec_find(a->sources, t) < 0) { let d = kn_arena_pause(); kn_vec_push(a->sources, kn_dup(t) as int); kn_arena_resume(d); }
+    }
+}
+
+/// dense scores of several queries against every chunk on the host: Q x N (the GPU version is in gpu.kc)
+fn kn_kb_query_embeddings(kb: *KnKb, queries: *KnVec) -> *f32 {
+    kn_kb_ready(kb);
+    let Q = queries->len; let out = kn_alloc((Q + 1) * KN_DIM * 4) as *f32;
+    for (q in 0..Q) {
+        let qw = kn_vec_new(); let qt = kn_query_terms(kb, kn_vec_str(queries, q), null, qw);
+        let wts = kn_alloc((qt->len + 1) * 8) as *float;
+        for (i in 0..qt->len) { wts[i] = wout_(qw, i) * kn_idf(kb, kn_term_id(kb, kn_vec_str(qt, i), false)); }
+        let e = kn_embed_terms(qt, wts);
+        for (k in 0..KN_DIM) { out[q * KN_DIM + k] = e[k]; }
+        kn_free(e as *u8); kn_free(wts as *u8);
+    }
+    return out;
+}
+fn kn_kb_dense_cpu(kb: *KnKb, queries: *KnVec) -> *f32 {
+    let qe = kn_kb_query_embeddings(kb, queries); let Q = queries->len; let N = kb->chunks->len;
+    let out = kn_alloc((Q * N + 1) * 4) as *f32;
+    for (q in 0..Q) { for (c in 0..N) { var s = 0.0; for (k in 0..KN_DIM) { s += qe[q * KN_DIM + k] * kb->emb[c * KN_DIM + k]; } out[q * N + c] = s; } }
+    return out;
+}

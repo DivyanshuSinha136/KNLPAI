@@ -1,0 +1,43 @@
+// no leaks on the request paths in the other languages: tokenizing, parsing, replying, dialogue and retrieval in es de hi zh ja ar ru
+import "common.kc";
+
+var ai: *KnAi; var dl: *KnDialog;
+fn o_parse() {
+    var i = 0;
+    while (i < 7) {
+        var tx = "reserva un vuelo de Goa a Tokio mañana";
+        if (i == 1) { tx = "ich möchte von Goa nach Paris fliegen morgen"; } if (i == 2) { tx = "मुझे कल गोवा से लंदन जाना है"; } if (i == 3) { tx = "订一张明天从果阿到巴黎的机票"; }
+        if (i == 4) { tx = "明日ゴアからパリまで予約して"; } if (i == 5) { tx = "أريد السفر من غوا إلى لندن غدا"; } if (i == 6) { tx = "забронируй билет из Гоа в Париж завтра"; }
+        let f = kn_ai_parse(ai, tx); let j = kn_frame_json(ai->dom, f); kn_free(j); let s = kn_ai_reply_to(ai, f); kn_free(s); kn_frame_free(f); i++;
+    }
+}
+fn qa(q: *u8) { let a = kn_kb_answer(ai->kb, q, null, null, 3, 0.2, 0.3, 2); kn_answer_free(a); }
+fn o_kb() {
+    qa("¿cuál es el límite de peso del equipaje facturado?"); qa("wann öffnet der Online-Check-in"); qa("टिकट रद्द करने पर पैसे वापस मिलेंगे क्या"); qa("取消机票可以退款吗");
+    qa("オンラインチェックインはいつ締め切られますか"); qa("هل أسترد المال إذا ألغيت التذكرة"); qa("когда закрывается онлайн регистрация");
+}
+fn o_dialog() {
+    kn_free(kn_dialog_say(dl, "quiero un billete desde Goa mañana")); kn_free(kn_dialog_say(dl, "París")); kn_free(kn_dialog_say(dl, "航班ai555的状态是什么")); kn_free(kn_dialog_say(dl, "привет"));
+    kn_free(kn_dialog_say(dl, "मुझे गोवा से लंदन जाना है")); kn_free(kn_dialog_say(dl, "कल")); kn_free(kn_dialog_say(dl, "ありがとう"));
+}
+fn o_terms() { let t = kn_terms("行李可以带多少公斤 сколько килограммов можно взять в багаже"); kn_vec_free_deep(t); let s = kn_sentences("今日は晴れです。公園へ行きましょう。Привет. Как дела?"); kn_vec_free_deep(s); }
+fn blocks() -> int { let m = mem_stats(); return m.heap_allocs - m.heap_frees; }
+fn bytes() -> int { let m = mem_stats(); return m.heap_bytes_in_use; }
+fn steady(name: *u8, op: fn(), n: int) {
+    for (i in 0..15) { op(); }
+    let b0 = blocks(); let y0 = bytes();
+    for (i in 0..n) { op(); }
+    let grown = blocks() - b0; let gb = bytes() - y0;
+    if (grown > 2 || gb > 512) { println("  ", name, ": +", grown, "blocks,", gb, "bytes over", n, "calls"); }
+    t_check(name, grown <= 2 && gb <= 512);
+}
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    let d = t_domain("polyglot.knl"); if (d == null) { return 1; }
+    ai = kn_ai_train(d, kn_train_opts());
+    kn_ai_load_kb(ai, "data/polyglot.kb"); if (ai->kb == null || ai->kb->docs->len == 0) { kn_ai_load_kb(ai, "../data/polyglot.kb"); }
+    dl = kn_dialog_new(ai);
+    steady("parse and reply in seven languages", o_parse, 40); steady("retrieval in seven languages", o_kb, 40);
+    steady("terms and sentences (CJK, Cyrillic)", o_terms, 200); steady("dialogue in four languages", o_dialog, 40);
+    return t_done();
+}

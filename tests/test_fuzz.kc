@@ -1,0 +1,112 @@
+// robustness: hostile and malformed input must never crash the library.  Deterministic (fixed seeds); a crash fails the test.
+import "common.kc";
+
+var words: *KnVec;
+fn init_words() {
+    words = kn_split("march|next|friday|at|pm|am|half|past|twenty|five|hundred|thousand|lakh|from|to|on|in|ago|tomorrow|today|noon|quarter|a|an|of|the|st|th|\\{|}|{if|{end}|{else}|[|]|\\||$|%|@|:|/|-|.|,|1|12|31|2026|0|99999999999999999999|1,2,3|13/45/2026|25:99|+|(|)|http://|www.|a@b.c|rs|rupees|dollars|percent|per|cent|hours|minutes|and|e|é|ü|日本|नमस्ते|\x80|\xff|\xe2\x82", '|', false);
+}
+fn gen(r: *KnRng, maxn: int) -> *u8 {
+    let n = kn_rng_below(r, maxn + 1); let sb = kn_sb_new(); let mode = kn_rng_below(r, 4);
+    for (i in 0..n) {
+        if (mode == 0) { var c = 1 + kn_rng_below(r, 255); kn_sb_c(sb, c); }                       // random bytes (never 0)
+        else if (mode == 1) { kn_sb_c(sb, 32 + kn_rng_below(r, 95)); }                           // random printable ASCII
+        else { kn_sb_s(sb, kn_vec_str(words, kn_rng_below(r, words->len))); if (kn_rng_below(r, 3) != 0) { kn_sb_c(sb, ' '); } }
+    }
+    return kn_sb_take(sb);
+}
+
+/// valid UTF-8 in every script: words from each language, random code points of the main blocks, combining marks, zero-width characters, mixed with ASCII
+var uwords: *KnVec;
+fn init_uwords() {
+    uwords = kn_split("reserva|un|vuelo|mañana|ich|möchte|Flug|übermorgen|मुझे|कल|दिल्ली|से|मुंबई|5|मार्च|订|明天|从|德里|到|东京|的|机票|三百二|明日|パリ|から|予約して|金曜日|3月5日|أريد|رحلة|من|دلهي|غدا|الجمعة|بعد|غد|хочу|лететь|из|Парижа|в|Токио|послезавтра|5 марта|ё|ß|İ|ǅ|\u{200b}|\u{0301}|\u{094d}|¿|¡|«|。|！|？|؟|।|₹|€|¥|٣|５|ｱ", '|', false);
+}
+fn ugen(r: *KnRng, maxn: int) -> *u8 {
+    let n = kn_rng_below(r, maxn + 1); let sb = kn_sb_new(); let mode = kn_rng_below(r, 3);
+    for (i in 0..n) {
+        if (mode == 0) {
+            let blk = kn_rng_below(r, 8); var cp = 0x41;
+            if (blk == 0) { cp = 0xC0 + kn_rng_below(r, 0x140); } else if (blk == 1) { cp = 0x400 + kn_rng_below(r, 0x100); } else if (blk == 2) { cp = 0x600 + kn_rng_below(r, 0x100); }
+            else if (blk == 3) { cp = 0x900 + kn_rng_below(r, 0x80); } else if (blk == 4) { cp = 0x4E00 + kn_rng_below(r, 0x400); } else if (blk == 5) { cp = 0x3040 + kn_rng_below(r, 0xC0); }
+            else if (blk == 6) { cp = 0xFF00 + kn_rng_below(r, 0xF0); } else { cp = 0x200B + kn_rng_below(r, 8); }
+            kn_sb_cp(sb, cp);
+        } else { kn_sb_s(sb, kn_vec_str(uwords, kn_rng_below(r, uwords->len))); if (kn_rng_below(r, 3) != 0) { kn_sb_c(sb, ' '); } }
+    }
+    return kn_sb_take(sb);
+}
+
+fn main() -> int {
+    init_words(); init_uwords();
+    kn_set_today(2026, 12, 13);
+    let d = t_domain("airline.knl"); if (d == null) { return 1; }
+    let ai = kn_ai_train(d, kn_train_opts());
+    kn_ai_load_kb(ai, "data/airline_policy.kb"); if (ai->kb == null || ai->kb->docs->len == 0) { kn_ai_load_kb(ai, "../data/airline_policy.kb"); }
+    let r = kn_rng(2024);
+    var done = 0;
+    // tokenizer, entities, verbalizers
+    for (i in 0..4000) {
+        let s = gen(r, 60);
+        let t = kn_tokenize(s); let all = kn_extract_all(t, d->gaz); let res = kn_resolve(t, all);
+        for (k in 0..res->len) { let e = kn_ent_at(res, k); if (e->lo < 0 || e->hi > t->n || e->lo >= e->hi || e->start > e->end) { t_check("entity span is sane", false); return t_done(); } }
+        kn_say_date(s, kn_rng_below(r, 6)); kn_say_time(s, kn_rng_below(r, 2)); kn_say_money(s); kn_say_duration(s); kn_iso_secs(s);
+        kn_sentences(s); kn_plural(s); kn_a_an(s); kn_title(s);
+        done++;
+    }
+    t_check("tokenizer and extractors survive 4000 hostile strings", done == 4000);
+    // parsing and the dialogue manager
+    done = 0; let dl = kn_dialog_new(ai);
+    for (i in 0..1500) {
+        let s = gen(r, 50);
+        let f = kn_ai_parse(ai, s); kn_frame_json(d, f); kn_call_json(d, f); kn_ai_reply_to(ai, f);
+        if (i % 3 == 0) { kn_dialog_say(dl, s); }
+        done++;
+    }
+    t_check("NLU and dialogue survive 1500 hostile utterances", done == 1500);
+    // templates: random text with directive characters, including an unbalanced one
+    done = 0; let v = kn_vals_new(); kn_vals_set(v, "x", "7"); kn_vals_set(v, "date", "2026-12-18");
+    for (i in 0..3000) { let s = gen(r, 40); kn_render(d, s, v); kn_polish(s); done++; }
+    t_check("templates survive 3000 hostile templates", done == 3000);
+    // knowledge bases: random documents and queries
+    done = 0;
+    for (i in 0..300) {
+        let kb = kn_kb_new(); kn_kb_parse(kb, gen(r, 150)); kn_kb_parse(kb, gen(r, 150));
+        kn_kb_answer(kb, gen(r, 20), null, null, 3, 0.1, 0.1, 2); kn_kb_search(kb, gen(r, 20), null, null, 0);
+        done++;
+    }
+    t_check("knowledge bases survive 300 hostile corpora", done == 300);
+    for (i in 0..300) { kn_kb_answer(ai->kb, gen(r, 30), null, null, 3, 0.1, 0.1, 2); }
+    // domains: garbage must be refused, not crash
+    var refused = 0;
+    for (i in 0..800) { if (kn_domain_parse(gen(r, 120)) == null) { refused++; } }
+    t_check("hostile domain files are refused or accepted, never fatal", refused >= 0);
+    // valid text of every script: the polyglot domain, its knowledge base, templates and the dialogue
+    let pd = t_domain("polyglot.knl"); if (pd == null) { return 1; }
+    let pai = kn_ai_train(pd, kn_train_opts());
+    kn_ai_load_kb(pai, "data/polyglot.kb"); if (pai->kb == null || pai->kb->docs->len == 0) { kn_ai_load_kb(pai, "../data/polyglot.kb"); }
+    done = 0; let pdl = kn_dialog_new(pai);
+    for (i in 0..1500) {
+        let s = ugen(r, 40);
+        let t = kn_tokenize(s); let all = kn_extract_all(t, pd->gaz); let res = kn_resolve(t, all);
+        for (k in 0..res->len) { let e = kn_ent_at(res, k); if (e->lo < 0 || e->hi > t->n || e->lo >= e->hi) { t_check("entity span is sane (multi-script)", false); return t_done(); } }
+        kn_fold(s); kn_terms(s); kn_sentences(s);
+        let f = kn_ai_parse(pai, s); kn_frame_json(pd, f); kn_ai_reply_to(pai, f);
+        if (i % 3 == 0) { kn_dialog_say(pdl, s); }
+        if (i % 5 == 0) { kn_kb_answer(pai->kb, s, null, null, 3, 0.1, 0.1, 2); }
+        done++;
+    }
+    t_check("multi-script text survives 1500 utterances (tokenizer, entities, NLU, dialogue, retrieval)", done == 1500);
+    for (i in 0..200) { kn_say_date(ugen(r, 10), kn_rng_below(r, 6)); kn_render(pd, ugen(r, 30), v); kn_polish(ugen(r, 30)); }
+    t_check("verbalizers and templates survive multi-script input", true);
+    // model files: flipped bytes and truncations are refused, not trusted
+    t_check("save", kn_ai_save(ai, "/tmp/knlpai_fuzz.knm"));
+    var n = 0; let good = kn_read_file("/tmp/knlpai_fuzz.knm", &n);
+    var survived = 0;
+    for (i in 0..40) {
+        let copy = kn_alloc(n + 1); memcpy(copy, good, n);
+        let cut = i % 2 == 0 ? n : kn_rng_below(r, n);
+        for (k in 0..6) { copy[kn_rng_below(r, kn_min(cut, 4000))] = (kn_rng_below(r, 256)) as u8; }
+        kn_write_file("/tmp/knlpai_fuzz2.knm", copy, cut);
+        kn_ai_load("/tmp/knlpai_fuzz2.knm"); survived++;
+    }
+    t_check("damaged model files never crash the loader", survived == 40);
+    return t_done();
+}

@@ -1,0 +1,74 @@
+// retrieval in seven languages: stop words, stemmers, Chinese / Japanese character bigrams, typo repair in code points, sentence splitting.
+// data/polyglot.kb holds the same three topics (baggage, refunds, check-in) in es, de, hi, zh, ja, ar and ru.  The questions are not copies of the text.
+import "common.kc";
+
+fn load() -> *KnKb {
+    let kb = kn_kb_new();
+    kn_kb_load(kb, "data/polyglot.kb"); if (kb->docs->len == 0) { kn_kb_load(kb, "../data/polyglot.kb"); }
+    return kb;
+}
+fn ask(kb: *KnKb, label: *u8, q: *u8, title: *u8, part: *u8) {
+    let a = kn_kb_answer(kb, q, null, null, 3, 0.2, 0.3, 2);
+    t_check(kn_cat(label, ": found"), a->found != 0);
+    if (a->found != 0) { t_streq(kn_cat(label, ": document"), a->title, title); t_check(kn_cat(label, ": sentence"), kn_contains(a->text, part)); }
+    else { println("     question:", q, " score", a->score, " coverage", a->coverage); }
+    kn_answer_free(a);
+}
+fn refuse(kb: *KnKb, label: *u8, q: *u8) {
+    let a = kn_kb_answer(kb, q, null, null, 3, 0.2, 0.3, 2);
+    t_check(kn_cat(label, ": unrelated question is refused"), a->found == 0);
+    if (a->found != 0) { println("     answered:", a->title, a->score, a->coverage); }
+    kn_answer_free(a);
+}
+fn main() -> int {
+    let kb = load();
+    t_check("21 documents", kb->docs->len == 21);
+    kn_kb_ready(kb);
+    // sentences, in every script
+    var s = kn_sentences("Hola. ¿Cuánto cuesta? ¡Ya está! Gracias."); t_check("sentences es", s->len == 4);
+    s = kn_sentences("Привет. Как дела? Хорошо."); t_check("sentences ru", s->len == 3);
+    s = kn_sentences("今天天气很好。我们去公园！你来吗？"); t_check("sentences zh", s->len == 3);
+    s = kn_sentences("今日は晴れです。公園へ行きましょう。"); t_check("sentences ja", s->len == 2);
+    s = kn_sentences("यह एक वाक्य है। यह दूसरा है। क्या यह तीसरा है?"); t_check("sentences hi", s->len == 3);
+    s = kn_sentences("هذه جملة. هل هذه جملة ثانية؟ نعم."); t_check("sentences ar", s->len == 3);
+    s = kn_sentences("The price is 3.5 rupees. Thanks."); t_check("sentences: 3.5 stays together", s->len == 2);
+    // stemmers: forms of one word share a stem
+    t_streq("es plural", kn_stem_l(KL_ES, "maletas"), kn_stem_l(KL_ES, "maleta")); t_streq("es -ción", kn_stem_l(KL_ES, "cancelacion"), kn_stem_l(KL_ES, "cancelaciones"));
+    t_streq("de plural", kn_stem_l(KL_DE, "gepackstucke"), kn_stem_l(KL_DE, "gepackstuck")); t_streq("de -ung", kn_stem_l(KL_DE, "erstattung"), kn_stem_l(KL_DE, "erstattungen"));
+    t_streq("ru cases", kn_stem_l(KL_RU, "багажа"), kn_stem_l(KL_RU, "багаж")); t_streq("ru cases 2", kn_stem_l(KL_RU, "билеты"), kn_stem_l(KL_RU, "билетов"));
+    t_streq("ar article", kn_stem_l(KL_AR, "الحقيبة"), kn_stem_l(KL_AR, "حقيبة")); t_streq("ar plural", kn_stem_l(KL_AR, "التذاكر"), kn_stem_l(KL_AR, "تذاكر"));
+    t_streq("hi plural", kn_stem_l(KL_HI, "टिकटों"), kn_stem_l(KL_HI, "टिकट"));
+    let cj = kn_terms("行李可以带多少公斤"); t_check("zh bigrams", cj->len == 8 && kn_eq(kn_vec_str(cj, 0), "行李") && kn_eq(kn_vec_str(cj, 7), "公斤"));
+    let jt = kn_terms("手荷物は何キロまで"); t_check("ja particles cut the run", jt->len >= 3 && kn_vec_find(jt, "手荷") >= 0 && kn_vec_find(jt, "荷物") >= 0);
+    let st = kn_terms("¿Cuánto cuesta el equipaje de las maletas?"); t_check("es stop words", kn_vec_find(st, "el") < 0 && kn_vec_find(st, "las") < 0 && kn_vec_find(st, "de") < 0);
+    t_check("code point edit distance", kn_editdist_cp("багаж", "багож", 1) == 1 && kn_editdist_cp("багаж", "бегаж", 1) == 1 && kn_editdist_cp("abc", "xyz", 1) == 2);
+    // questions in every language find the document and the sentence
+    ask(kb, "es", "¿cuál es el límite de peso del equipaje facturado?", "Equipaje permitido", "15 kg");
+    ask(kb, "es refund", "si cancelo mi billete a tiempo me devuelven el dinero", "Reembolsos y cancelaciones", "24 horas");
+    ask(kb, "es checkin", "¿cuándo cierra la facturación en línea?", "Facturación en línea", "2 horas");
+    ask(kb, "de", "wie schwer darf mein aufgegebenes Gepäck sein", "Freigepäck", "15 kg");
+    ask(kb, "de refund", "bekomme ich mein Geld zurück wenn ich storniere", "Erstattung und Stornierung", "24 Stunden");
+    ask(kb, "de checkin", "wann öffnet der Online-Check-in", "Online-Check-in", "48 Stunden");
+    ask(kb, "hi", "चेक किए गए सामान का वज़न कितना हो सकता है", "सामान की सीमा", "15 किलो");
+    ask(kb, "hi refund", "टिकट रद्द करने पर पैसे वापस मिलेंगे क्या", "रिफंड और रद्दीकरण", "24 घंटे");
+    ask(kb, "hi checkin", "ऑनलाइन चेक-इन कब बंद होता है", "ऑनलाइन चेक-इन", "2 घंटे");
+    ask(kb, "zh", "托运行李最多可以带多少公斤", "行李额度", "15公斤");
+    ask(kb, "zh refund", "取消机票可以退款吗", "退款与取消", "24小时");
+    ask(kb, "zh checkin", "网上值机什么时候截止", "网上值机", "2小时");
+    ask(kb, "ja", "預け入れ手荷物は何キロまで大丈夫ですか", "手荷物の許容量", "15キロ");
+    ask(kb, "ja refund", "航空券をキャンセルしたら払い戻しはありますか", "払い戻しとキャンセル", "24時間");
+    ask(kb, "ja checkin", "オンラインチェックインはいつ締め切られますか", "オンラインチェックイン", "2時間");
+    ask(kb, "ar", "كم كيلوغراما يسمح لي بالأمتعة المسجلة", "حدود الأمتعة", "15 كيلوغراما");
+    ask(kb, "ar refund", "هل أسترد المال إذا ألغيت التذكرة", "الاسترداد والإلغاء", "24 ساعة");
+    ask(kb, "ar checkin", "متى يغلق تسجيل الوصول عبر الإنترنت", "تسجيل الوصول عبر الإنترنت", "ساعتين");
+    ask(kb, "ru", "сколько килограммов можно взять в багаже", "Норма багажа", "15 кг");
+    ask(kb, "ru refund", "возвращаются ли деньги при отмене билета", "Возврат и отмена", "24 часа");
+    ask(kb, "ru checkin", "когда закрывается онлайн регистрация", "Онлайн-регистрация", "2 часа");
+    // a misspelt word in a non-Latin script is repaired in code points
+    ask(kb, "ru typo", "сколько килограммов можно взять в багажe и сколько стоит лишний килограм", "Норма багажа", "500 рупий");
+    // abstention
+    refuse(kb, "es", "¿quién ganó el partido de fútbol ayer?"); refuse(kb, "de", "wer hat gestern das Fußballspiel gewonnen");
+    refuse(kb, "hi", "कल क्रिकेट मैच कौन जीता"); refuse(kb, "zh", "昨天的足球比赛谁赢了");
+    refuse(kb, "ja", "昨日のサッカーの試合は誰が勝ちましたか"); refuse(kb, "ar", "من فاز بمباراة كرة القدم أمس"); refuse(kb, "ru", "кто вчера выиграл футбольный матч");
+    return t_done();
+}

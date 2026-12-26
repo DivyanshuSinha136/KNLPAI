@@ -1,0 +1,34 @@
+// 05_functions -- function mapping: intents call KingCobra functions, the arguments are slots.   kcs run examples/05_functions.kc
+// The `function` blocks at the end of data/airline.knl say which slots feed which arguments.
+import "../knlpai.kc";
+
+fn book(a: *KnArgs) -> *u8 {                                   // args: from, to, date, passengers = 1, cabin = economy
+    let n = kn_args_int(a, "passengers", 1);
+    kn_args_out(a, "ref", sprintf("KN%d", 1000 + kn_args_days(a, "date", 0) % 5000));      // extra values for the reply template: {ref}
+    kn_args_out(a, "fare", kn_say_money(sprintf("%d INR", 4500 * n)));
+    return kn_args_keep(a, sprintf("%d seat(s) %s to %s", n, kn_args_get(a, "from"), kn_args_get(a, "to")));  // {result}
+}
+fn status(a: *KnArgs) -> *u8 { return kn_dup(kn_eqi(kn_args_get(a, "flight_no"), "AI202") ? "on time" : "scheduled"); }
+fn cancel(a: *KnArgs) -> *u8 {
+    if (!kn_eqi(kn_args_get(a, "flight_no"), "AI202")) { kn_set_error(kn_args_keep(a, sprintf("there is no booking on %s", kn_args_get(a, "flight_no")))); return null; }
+    return kn_dup("your booking is cancelled");
+}
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    let dom = kn_domain_load("data/airline.knl");
+    let ai = kn_ai_train(dom, kn_train_opts());
+    kn_ai_register(ai, "book_flight", &book as int);
+    kn_ai_register(ai, "check_status", &status as int);
+    kn_ai_register(ai, "cancel_booking", &cancel as int);
+
+    println("--- the call as JSON (for dispatching somewhere else)");
+    println(kn_call_json(dom, kn_ai_parse(ai, "book 3 tickets from delhi to goa tomorrow in business class")));
+    println(kn_call_json(dom, kn_ai_parse(ai, "book a flight to paris")));        // "missing" lists what must still be asked
+
+    println("--- a dialogue: missing arguments are asked for, then the function is called");
+    let dl = kn_dialog_new(ai);
+    let turns = kn_split("book a flight|pune|goa|next friday|status of flight AI202|cancel flight ZZ9|cancel flight AI202", '|', true);
+    for (i in 0..turns->len) { let u = kn_vec_str(turns, i); println("you:", u); println("bot:", kn_dialog_say(dl, u)); }
+    return 0;
+}

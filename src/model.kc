@@ -1,0 +1,98 @@
+// model.kc -- saving and loading a trained KnAi in one file (.knm): the domain text, the intent network, the tagger weights and the
+// generator's counts.  Little endian; floats are stored as f32.   Author: Divyanshu Sinha (MIT License)
+import "gpu.kc";
+
+var KN_MAGIC: *u8 = "KNLPAI04";
+
+fn kn_ai_save(ai: *KnAi, path: *u8) -> bool {
+    let b = kn_bin_new(); let m = ai->nlu->im; let g = ai->nlu->tg;
+    kn_bin_s(b, KN_MAGIC);
+    kn_bin_s(b, ai->dom->src);
+    kn_bin_i(b, ai->nlu->nf); kn_bin_i(b, ai->nlu->nh); kn_bin_i(b, ai->nlu->h);
+    // intent network
+    for (i in 0..m->nf * m->h) { kn_bin_f(b, m->e[i]); }
+    for (i in 0..m->h * m->h) { kn_bin_f(b, m->w1[i]); }
+    for (i in 0..m->h) { kn_bin_f(b, m->b1[i]); }
+    for (i in 0..m->c * m->h) { kn_bin_f(b, m->w2[i]); }
+    for (i in 0..m->c) { kn_bin_f(b, m->b2[i]); }
+    kn_bin_bytes(b, m->seen, m->nf / 8 + 1);
+    // tagger: sparse weights
+    var nz = 0; for (i in 0..g->nh * g->nl) { if (g->w[i] != 0.0) { nz++; } }
+    kn_bin_i(b, g->nl); kn_bin_i(b, nz);
+    for (i in 0..g->nh * g->nl) { if (g->w[i] != 0.0) { kn_bin_i(b, i); kn_bin_f(b, g->w[i]); } }
+    for (i in 0..(g->nl + 1) * g->nl) { kn_bin_f(b, g->tr[i]); }
+    // generator counts
+    kn_bin_i(b, ai->gen->cnt->len);
+    for (i in 0..ai->gen->cnt->cap) { if (ai->gen->cnt->keys[i] != 0) { kn_bin_s(b, ai->gen->cnt->keys[i] as *u8); kn_bin_i(b, ai->gen->cnt->vals[i]); } }
+    kn_bin_i(b, ai->use_gen);
+    // the knowledge base (documents only; the index is rebuilt on load)
+    let nd = ai->kb == null ? 0 : ai->kb->docs->len; kn_bin_i(b, nd);
+    for (i in 0..nd) {
+        let doc = kn_kb_doc(ai->kb, i); kn_bin_s(b, doc->title); kn_bin_i(b, doc->mk->len);
+        for (k in 0..doc->mk->len) { kn_bin_s(b, kn_vec_str(doc->mk, k)); kn_bin_s(b, kn_vec_str(doc->mv, k)); }
+        kn_bin_s(b, doc->text);
+    }
+    kn_bin_f(b, ai->nlu->temp);                                  // calibration temperature (0 = none)
+    let ok = kn_write_file(path, b->p, b->len);
+    kn_free(b->p); kn_free(b as *u8);
+    return ok;
+}
+
+/// load a .knm file; null (kn_error says why) when it is missing, damaged or from another version
+fn kn_ai_load(path: *u8) -> *KnAi {
+    var n = 0; let data = kn_read_file(path, &n);
+    if (data == null) { return null; }
+    let b = kn_bin_of(data, n);
+    let magic = kn_rd_s(b);
+    if (!kn_eq(magic, KN_MAGIC)) { if (kn_starts(magic, "KNLPAI0")) { kn_set_error(sprintf("model file version %s is not readable by this knlpai (it wants %s): train the model again", magic, KN_MAGIC)); } else { kn_set_error("not a KNLPAI model file"); } return null; }
+    let src = kn_rd_s(b);
+    let d = kn_domain_parse(src);
+    if (d == null) { return null; }
+    let nf = kn_rd_i(b); let nh = kn_rd_i(b); let h = kn_rd_i(b);
+    if (b->bad != 0 || nf < 8 || nf > 1048576 || nh < 8 || nh > 16777216 || h < 1 || h > 1024) { kn_set_error("damaged model file"); return null; }
+    let nlu = kn_alloc(sizeof(KnNlu)) as *KnNlu; nlu->dom = d; nlu->nf = nf; nlu->nh = nh; nlu->h = h;
+    let rng = kn_rng(1);
+    let m = kn_im_new(nf, h, d->intents->len, rng); nlu->im = m;
+    for (i in 0..nf * h) { m->e[i] = kn_rd_f(b); }
+    for (i in 0..h * h) { m->w1[i] = kn_rd_f(b); }
+    for (i in 0..h) { m->b1[i] = kn_rd_f(b); }
+    for (i in 0..m->c * h) { m->w2[i] = kn_rd_f(b); }
+    for (i in 0..m->c) { m->b2[i] = kn_rd_f(b); }
+    var sn = 0; let seen = kn_rd_bytes(b, &sn);
+    if (sn == nf / 8 + 1) { memcpy(m->seen, seen, sn); }
+    let g = kn_tg_new(nh, d->slots->len); nlu->tg = g;
+    let nl = kn_rd_i(b); let nz = kn_rd_i(b);
+    if (nl != g->nl || nz < 0 || nz > nh * nl) { kn_set_error("the model does not match its domain"); return null; }
+    for (k in 0..nz) { let i = kn_rd_i(b); let v = kn_rd_f(b); if (i >= 0 && i < nh * nl) { g->w[i] = v; } }
+    for (i in 0..(nl + 1) * nl) { g->tr[i] = kn_rd_f(b); }
+    let gen = kn_gen_new();
+    let cn = kn_rd_i(b);
+    for (k in 0..cn) { let key = kn_rd_s(b); let v = kn_rd_i(b); kn_map_put(gen->cnt, key, v); kn_free(key); }
+    // rebuild the successor lists from the keys: everything but the context totals, the mention counters and the last field is the context
+    for (i in 0..gen->cnt->cap) {
+        let key = gen->cnt->keys[i] as *u8;
+        if (key == null) { continue; }
+        let c0 = key[0];
+        if (!(c0 == 'T' || c0 == 'B' || c0 == 't' || c0 == 'b' || c0 == 'u') || key[1] != 1) { continue; }
+        var last = strlen(key) - 1; while (last > 0 && key[last] != 1) { last--; }
+        let ctx = kn_dupn(key, last);
+        var lst = kn_map_get(gen->succ, ctx, 0) as *KnVec;
+        if (lst == null) { lst = kn_vec_new(); kn_map_put(gen->succ, ctx, lst as int); }
+        kn_vec_push(lst, kn_dup(key + last + 1) as int);
+        kn_free(ctx);
+    }
+    let ug = kn_rd_i(b);
+    var kb: *KnKb = null; let nd = kn_rd_i(b);
+    if (nd > 0 && nd < 1000000) {
+        kb = kn_kb_new();
+        for (i in 0..nd) {
+            let title = kn_rd_s(b); let nm = kn_rd_i(b); let doc = kn_kb_add(kb, title, "");
+            for (k in 0..nm) { let key = kn_rd_s(b); let val = kn_rd_s(b); kn_kb_set_meta(doc, key, val); }
+            kn_free(doc->text); doc->text = kn_rd_s(b);
+        }
+    }
+    let tmp = kn_rd_f(b); if (tmp > 0.05 && tmp < 50.0) { nlu->temp = tmp; }
+    if (b->bad != 0) { kn_set_error("the model file is truncated"); return null; }
+    let ai = kn_alloc(sizeof(KnAi)) as *KnAi; ai->dom = d; ai->nlu = nlu; ai->gen = gen; ai->use_gen = ug; ai->kb = kb; ai->fns = kn_map_new();
+    return ai;
+}

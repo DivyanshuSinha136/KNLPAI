@@ -1,0 +1,301 @@
+// nlg.kc -- the template engine of the generator: slots -> text.
+//
+// Template syntax
+//   {slot}                     the slot value, said by its type (a date as "Friday, December 18th", a time as "5:30 PM", money as "$20")
+//   {slot:filter:filter}       filters: raw  date0..date4  date  time  time24  money  duration  words  ord  ordw  commas
+//                                       cap  upper  lower  title  plural  a  noun=seat | noun=person/people
+//   {if slot}..{else}..{end}   {if !slot} for "not filled"; blocks nest
+//   [Hello|Hi|Hey]             one alternative, chosen by a hash of the slot values and the generator seed
+//   \{ \[ \\                   literal characters
+// A reply is polished afterwards: spacing before punctuation, capital letters after sentence ends, a/an agreement.
+// Author: Divyanshu Sinha (MIT License)
+import "domain.kc";
+import "nlu.kc";
+import "i18n.kc";
+
+struct KnVals { names: *KnVec, vals: *KnVec }
+fn kn_vals_new() -> *KnVals { let v = kn_alloc(sizeof(KnVals)) as *KnVals; v->names = kn_vec_new(); v->vals = kn_vec_new(); return v; }
+fn kn_vals_free(v: *KnVals) { if (v == null) { return; } kn_vec_free_deep(v->names); kn_vec_free_deep(v->vals); kn_free(v as *u8); }
+fn kn_vals_find(v: *KnVals, name: *u8) -> int { for (i in 0..v->names->len) { if (kn_eq(kn_vec_str(v->names, i), name)) { return i; } } return -1; }
+fn kn_vals_set(v: *KnVals, name: *u8, value: *u8) {
+    let i = kn_vals_find(v, name);
+    if (i >= 0) { kn_free(v->vals->p[i] as *u8); v->vals->p[i] = kn_dup(value) as int; return; }
+    kn_vec_push(v->names, kn_dup(name) as int); kn_vec_push(v->vals, kn_dup(value) as int);
+}
+/// add a value to a multi slot (values are kept apart by a record separator and said as a list: "a, b and c")
+fn kn_vals_add(v: *KnVals, name: *u8, value: *u8) {
+    let i = kn_vals_find(v, name);
+    if (i < 0) { kn_vals_set(v, name, value); return; }
+    let cur = kn_vec_str(v->vals, i);
+    let parts = kn_split(cur, 30, true);
+    if (kn_vec_find(parts, value) >= 0) { kn_vec_free_deep(parts); return; }
+    kn_vec_free_deep(parts);
+    let sb = kn_sb_new(); kn_sb_s(sb, cur); kn_sb_c(sb, 30); kn_sb_s(sb, value);
+    kn_free(v->vals->p[i] as *u8); v->vals->p[i] = kn_sb_take(sb) as int;
+}
+fn kn_vals_get(v: *KnVals, name: *u8) -> *u8 { let i = kn_vals_find(v, name); if (i < 0) { return null; } return kn_vec_str(v->vals, i); }
+fn kn_vals_del(v: *KnVals, name: *u8) {
+    let i = kn_vals_find(v, name); if (i < 0) { return; }
+    kn_free(v->names->p[i] as *u8); kn_free(v->vals->p[i] as *u8);
+    for (k in i + 1..v->names->len) { v->names->p[k - 1] = v->names->p[k]; v->vals->p[k - 1] = v->vals->p[k]; }
+    v->names->len--; v->vals->len--;
+}
+fn kn_vals_from_frame(f: *KnFrame) -> *KnVals {
+    let v = kn_vals_new();
+    for (i in 0..f->slots->len) { let s = kn_frame_slot(f, i); kn_vals_add(v, s->name, s->value); }
+    return v;
+}
+fn kn_vals_hash(v: *KnVals) -> int { var h = 2166136261; for (i in 0..v->vals->len) { h = kn_hash2(h, kn_vec_str(v->vals, i)); } return h; }
+
+var kn_nlg_seed: int;
+/// vary the choice among [a|b|c] alternatives and among equally good templates
+fn kn_nlg_set_seed(s: int) { kn_nlg_seed = s; }
+
+/// the render state shared by the recursive pieces
+struct KnRender { dom: *KnDomain, vals: *KnVals, missing: int, used: int, usedmask: int, h: int, pos: int }
+
+fn kn_slot_kind_of(d: *KnDomain, name: *u8) -> int { if (d == null) { return 0; } let i = kn_slot_index(d, name); if (i < 0) { return 0; } return kn_dom_slot(d, i)->kind; }
+
+/// a slot's value said by its type; a multi slot becomes a list: "pepperoni, olives and corn"
+fn kn_say_slot(d: *KnDomain, name: *u8, v: *u8) -> *u8 {
+    let kind = kn_slot_kind_of(d, name);
+    if (kn_index(v, 30) < 0) { return kn_say_value(kind, v); }
+    let parts = kn_split(v, 30, true); let said = kn_vec_new();
+    for (i in 0..parts->len) { kn_vec_push(said, kn_say_value(kind, kn_vec_str(parts, i)) as int); }
+    let r = kn_join_list(said, "and");
+    kn_vec_free_deep(parts); kn_vec_free_deep(said);
+    return r;
+}
+/// a value said the way its type is said
+fn kn_say_value(kind: int, v: *u8) -> *u8 {
+    if (kind == KN_E_DATE) { return kn_say_date(v, 1); }
+    if (kind == KN_E_TIME) { return kn_say_time(v, 0); }
+    if (kind == KN_E_MONEY) { return kn_say_money(v); }
+    if (kind == KN_E_DURATION) { return kn_say_duration(v); }
+    return kn_dup(v);
+}
+fn kn_apply_filter(kind: int, v: *u8, filter: *u8) -> *u8 {
+    if (kn_eq(filter, "raw")) { return kn_dup(v); }
+    if (kn_eq(filter, "date")) { return kn_say_date(v, 1); }
+    if (kn_starts(filter, "date") && strlen(filter) == 5) { return kn_say_date(v, filter[4] - '0'); }
+    if (kn_eq(filter, "time")) { return kn_say_time(v, 0); }
+    if (kn_eq(filter, "time24")) { return kn_say_time(v, 1); }
+    if (kn_eq(filter, "money")) { return kn_say_money(v); }
+    if (kn_eq(filter, "duration")) { return kn_say_duration(v); }
+    if (kn_eq(filter, "words")) { return kn_num_to_words(atoi(v)); }
+    if (kn_eq(filter, "ord")) { return kn_ordinal(atoi(v)); }
+    if (kn_eq(filter, "ordw")) { return kn_ordinal_words(atoi(v)); }
+    if (kn_eq(filter, "commas")) { return kn_with_commas(atoi(v)); }
+    if (kn_eq(filter, "cap")) { return kn_capitalize_u(v); }
+    if (kn_eq(filter, "upper")) { return kn_upper_u(v); }
+    if (kn_eq(filter, "lower")) { return kn_lower_u(v); }
+    if (kn_eq(filter, "title")) { return kn_title_u(v); }
+    if (kn_eq(filter, "plural")) { return kn_plural(v); }
+    if (kn_eq(filter, "a")) { if (kn_cur_lang != KL_EN) { return kn_dup(v); } return kn_wrap(kn_a_an(v), " ", v); }
+    if (kn_starts(filter, "noun=")) {
+        let spec = filter + 5; let cnt = atoi(v);
+        if (kn_count_fields(spec, '/') == 1 && kn_cur_lang == KL_EN) { return cnt == 1 && atof(v) == 1.0 ? kn_dup(spec) : kn_plural_en(spec); }
+        return kn_pick_form(spec, cnt);
+    }
+    return kn_dup(v);
+}
+
+/// find the end of a bracket group starting at s[i] == '[' (nesting [] and {}); -1 when unbalanced
+fn kn_tpl_close(s: *u8, i: int) -> int {
+    var depth = 0; var j = i;
+    while (s[j] != 0) {
+        if (s[j] == '\\' && s[j + 1] != 0) { j = j + 2; continue; }
+        if (s[j] == '[' || s[j] == '{') { depth++; }
+        else if (s[j] == ']' || s[j] == '}') { depth--; if (depth == 0) { return j; } }
+        j++;
+    }
+    return -1;
+}
+
+fn kn_tpl_directive(tpl: *u8, r: *KnRender, dir: *u8, emit: bool, sb: *KnSb) {
+    if (kn_starts(dir, "if ")) {
+        var name = kn_trim(dir + 3); var neg = false;
+        if (name[0] == '!') { neg = true; let n2 = kn_trim(name + 1); kn_free(name); name = n2; }
+        let have = kn_vals_get(r->vals, name) != null;
+        kn_free(name);
+        let cond = neg ? !have : have;
+        let t = kn_tpl_block(tpl, r, emit && cond, sb);
+        if (t == 1) { kn_tpl_block(tpl, r, emit && !cond, sb); }
+        return;
+    }
+    // {slot:filter:filter}
+    let parts = kn_split(dir, ':', false);
+    let name = kn_vec_str(parts, 0);
+    if (!emit) { kn_vec_free_deep(parts); return; }
+    let v = kn_vals_get(r->vals, name);
+    if (v == null) { r->missing++; kn_vec_free_deep(parts); return; }
+    r->used = r->used + 1;
+    let idx = kn_vals_find(r->vals, name); if (idx < 62) { r->usedmask = r->usedmask | (1 << idx); }
+    let kind = kn_slot_kind_of(r->dom, name);
+    var cur: *u8 = null;
+    if (parts->len == 1) { cur = kn_say_slot(r->dom, name, v); }
+    else {
+        cur = kn_index(v, 30) >= 0 ? kn_say_slot(r->dom, name, v) : kn_dup(v);
+        for (k in 1..parts->len) { let nx = kn_apply_filter(kind, cur, kn_vec_str(parts, k)); kn_free(cur); cur = nx; }
+    }
+    kn_sb_s(sb, cur); kn_free(cur);
+    kn_vec_free_deep(parts);
+}
+fn kn_tpl_block(tpl: *u8, r: *KnRender, emit: bool, sb: *KnSb) -> int {
+    while (tpl[r->pos] != 0) {
+        let c = tpl[r->pos] as int;
+        if (c == '\\' && tpl[r->pos + 1] != 0) { if (emit) { kn_sb_c(sb, tpl[r->pos + 1]); } r->pos = r->pos + 2; continue; }
+        if (c == '{') {
+            let e = kn_tpl_close(tpl, r->pos);
+            if (e < 0) { if (emit) { kn_sb_c(sb, c); } r->pos++; continue; }
+            let dir = kn_trimn(tpl + r->pos + 1, e - r->pos - 1);
+            r->pos = e + 1;
+            if (kn_eq(dir, "else")) { kn_free(dir); return 1; }
+            if (kn_eq(dir, "end")) { kn_free(dir); return 2; }
+            kn_tpl_directive(tpl, r, dir, emit, sb);
+            kn_free(dir); continue;
+        }
+        if (c == '[') {
+            let e = kn_tpl_close(tpl, r->pos);
+            var hasbar = false; var cuts = kn_vec_new();
+            if (e > 0) {
+                var depth = 0; var start = r->pos + 1;
+                var j = r->pos;
+                while (j <= e) {
+                    let d = tpl[j];
+                    if (d == '\\') { j = j + 2; continue; }
+                    if (d == '[' || d == '{') { depth++; } else if (d == ']' || d == '}') { depth--; }
+                    else if (d == '|' && depth == 1) { hasbar = true; kn_vec_push(cuts, kn_dupn(tpl + start, j - start) as int); start = j + 1; }
+                    j++;
+                }
+                if (hasbar) { kn_vec_push(cuts, kn_dupn(tpl + start, e - start) as int); }
+            }
+            if (e < 0 || !hasbar) { if (emit) { kn_sb_c(sb, c); } r->pos++; kn_vec_free_deep(cuts); continue; }
+            r->pos = e + 1;
+            if (emit) {
+                let k = (r->h + kn_nlg_seed + r->pos * 7) % cuts->len;
+                let alt = kn_vec_str(cuts, (k < 0 ? 0 - k : k));
+                let sub = kn_alloc(sizeof(KnRender)) as *KnRender; sub->dom = r->dom; sub->vals = r->vals; sub->h = r->h;
+                kn_tpl_block(alt, sub, true, sb);
+                r->missing = r->missing + sub->missing; r->used = r->used + sub->used; r->usedmask = r->usedmask | sub->usedmask; kn_free(sub as *u8);
+            }
+            kn_vec_free_deep(cuts); continue;
+        }
+        if (emit) { kn_sb_c(sb, c); }
+        r->pos++;
+    }
+    return 0;
+}
+
+/// fix spacing, capitalization and a/an in a finished sentence
+fn kn_polish(s: *u8) -> *u8 {
+    let n = strlen(s); let sb = kn_sb_new(); var cap = true; var i = 0;
+    while (i < n) {
+        let c = s[i] as int;
+        if (kn_isspace(c)) {
+            var j = i; while (j < n && kn_isspace(s[j])) { j++; }
+            let nx = j < n ? s[j] as int : 0;
+            if (sb->len > 0 && nx != 0 && nx != ',' && nx != '.' && nx != '!' && nx != '?' && nx != ';' && nx != ':' && nx != ')') { kn_sb_c(sb, ' '); }
+            i = j; continue;
+        }
+        if (c >= 0x80) {
+            var cp = 0; let ul = kn_utf8_next(s, i, &cp); let cls = kn_cp_class(cp);
+            if (cls == KC_PUNCT) { kn_sb_n(sb, s + i, ul); }                           // ¿ ¡ « keep the pending capital
+            else if (cap && cls == KC_LETTER) { kn_sb_cp(sb, kn_cp_upper(cp)); cap = false; }
+            else { kn_sb_n(sb, s + i, ul); cap = false; }
+            i = i + ul; continue;
+        }
+        if (cap && c >= 'a' && c <= 'z') { kn_sb_c(sb, c - 32); cap = false; }
+        else { kn_sb_c(sb, c); if (!kn_isspace(c) && c != '"' && c != '\'') { cap = false; } }
+        if (c == '.' || c == '!' || c == '?') { if (s[i + 1] == 0 || kn_isspace(s[i + 1])) { cap = true; } }
+        i++;
+    }
+    // a / an agreement
+    let r = kn_sb_take(sb); let m = strlen(r); i = 0;
+    if (kn_cur_lang != KL_EN) { return r; }
+    while (i < m) {
+        if ((i == 0 || r[i - 1] == ' ') && (r[i] == 'a' || r[i] == 'A') && (r[i + 1] == ' ' || (kn_lc(r[i + 1]) == 'n' && r[i + 2] == ' '))) {
+            let wstart = r[i + 1] == ' ' ? i + 2 : i + 3;
+            if (kn_isalpha(r[wstart])) {
+                var we = wstart; while (kn_isalnum(r[we])) { we++; }
+                let word = kn_dupn(r + wstart, we - wstart);
+                let art = kn_a_an(word);
+                let upper = r[i] == 'A';
+                let out = kn_sb_new(); kn_sb_n(out, r, i);
+                if (upper) { kn_sb_c(out, 'A'); kn_sb_s(out, strlen(art) == 2 ? "n" : ""); } else { kn_sb_s(out, art); }
+                kn_sb_s(out, r + wstart - 1);
+                kn_free(word); kn_free(r); return kn_polish_tail(kn_sb_take(out), i + 2);
+            }
+        }
+        i++;
+    }
+    return r;
+}
+fn kn_polish_tail(s: *u8, from: int) -> *u8 {                // re-run the article pass on the rest of the string
+    let n = strlen(s); var i = from;
+    while (i < n) {
+        if (s[i - 1] == ' ' && (s[i] == 'a' || s[i] == 'A') && (s[i + 1] == ' ' || (kn_lc(s[i + 1]) == 'n' && s[i + 2] == ' '))) {
+            let wstart = s[i + 1] == ' ' ? i + 2 : i + 3;
+            if (kn_isalpha(s[wstart])) {
+                var we = wstart; while (kn_isalnum(s[we])) { we++; }
+                let word = kn_dupn(s + wstart, we - wstart); let art = kn_a_an(word);
+                let out = kn_sb_new(); kn_sb_n(out, s, i);
+                if (s[i] == 'A') { kn_sb_c(out, 'A'); kn_sb_s(out, strlen(art) == 2 ? "n" : ""); } else { kn_sb_s(out, art); }
+                kn_sb_s(out, s + wstart - 1);
+                kn_free(word); kn_free(s); return kn_polish_tail(kn_sb_take(out), i + 2);
+            }
+        }
+        i++;
+    }
+    return s;
+}
+
+/// render one template.  *missing receives the number of unfilled slots it needed, *used the number of slot references it printed.
+fn kn_render_t(d: *KnDomain, tpl: *u8, vals: *KnVals, missing: *int, used: *int) -> *u8 {
+    let r = kn_alloc(sizeof(KnRender)) as *KnRender; r->dom = d; r->vals = vals; r->h = kn_vals_hash(vals) & 0x7FFFFFFF;
+    let sb = kn_sb_new();
+    kn_tpl_block(tpl, r, true, sb);
+    let raw = kn_sb_take(sb);
+    if (missing != null) { *missing = r->missing; }
+    if (used != null) { *used = r->used; }
+    kn_free(r as *u8);
+    let out = kn_polish(raw); kn_free(raw);
+    return out;
+}
+fn kn_render(d: *KnDomain, tpl: *u8, vals: *KnVals) -> *u8 { return kn_render_t(d, tpl, vals, null, null); }
+
+/// the best template of the act for these slots: all needed slots present, most given slots mentioned.  null (with kn_error) when the act is unknown.
+fn kn_nlg_say(d: *KnDomain, act: *u8, vals: *KnVals) -> *u8 {
+    let ai = kn_act_index(d, act);
+    if (ai < 0) { kn_set_error("unknown act"); return null; }
+    let a = kn_dom_act(d, ai);
+    if (a->tpl->len == 0) { kn_set_error("the act has no templates"); return null; }
+    var best = -1; var bscore = -1000000000; var bn = 0;
+    let texts = kn_vec_new(); let scores = kn_vec_new();
+    // the templates of the current language; if there are none, the untagged ones; if there are none, all of them
+    var nlang = 0; var nneutral = 0;
+    for (k in 0..a->tpl->len) { if (a->tpl_lang->p[k] == kn_cur_lang) { nlang++; } else if (a->tpl_lang->p[k] < 0) { nneutral++; } }
+    let want = nlang > 0 ? kn_cur_lang : (nneutral > 0 ? -1 : -2);
+    for (k in 0..a->tpl->len) {
+        if (want != -2 && a->tpl_lang->p[k] != want) { kn_vec_push(texts, kn_dup("") as int); kn_vec_push(scores, -2000000000); continue; }
+        var miss = 0; var used = 0;
+        let s = kn_render_t(d, kn_vec_str(a->tpl, k), vals, &miss, &used);
+        // distinct given slots that were printed
+        var distinct = 0;
+        let rr = kn_alloc(sizeof(KnRender)) as *KnRender; rr->dom = d; rr->vals = vals;
+        let sb = kn_sb_new(); rr->h = 0; kn_tpl_block(kn_vec_str(a->tpl, k), rr, true, sb); distinct = 0;
+        for (b in 0..62) { if ((rr->usedmask >> b) & 1 != 0) { distinct++; } }
+        kn_free(sb->p); kn_free(sb as *u8); kn_free(rr as *u8);
+        let sc = distinct * 10 - miss * 1000 - (vals->names->len - distinct);
+        kn_vec_push(texts, s as int); kn_vec_push(scores, sc);
+        if (sc > bscore) { bscore = sc; }
+    }
+    // all templates within the best score are equally good: choose among them by the hash and the seed
+    var ties = 0; for (k in 0..a->tpl->len) { if (scores->p[k] == bscore) { ties++; } }
+    var pick = ((kn_vals_hash(vals) & 0x7FFFFFFF) + kn_nlg_seed) % ties; var seen = 0;
+    for (k in 0..a->tpl->len) { if (scores->p[k] == bscore) { if (seen == pick) { best = k; } seen++; } }
+    let result = kn_dup(kn_vec_str(texts, best));
+    kn_vec_free_deep(texts); kn_vec_free(scores);
+    if (bscore < -500) { kn_set_error("some slots needed by the template were missing"); }
+    return result;
+}

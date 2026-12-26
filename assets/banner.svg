@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="KNLPAI: natural language understanding and generation for KingCobra">
+<title>KNLPAI: natural language understanding and generation for KingCobra</title>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1020"/><stop offset="1" stop-color="#132a3f"/></linearGradient>
+<linearGradient id="ac" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#38bdf8"/><stop offset=".5" stop-color="#a78bfa"/><stop offset="1" stop-color="#34d399"/></linearGradient>
+</defs>
+<style>
+.s{font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.f{stroke-dasharray:6 10;animation:f 1.2s linear infinite}@keyframes f{to{stroke-dashoffset:-32}}
+.p{animation:p 4s ease-in-out infinite}@keyframes p{0%,100%{opacity:.6}50%{opacity:1}}
+.o{animation:o 9s ease-in-out infinite alternate}@keyframes o{to{transform:translate(40px,18px)}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+<rect width="1200" height="300" rx="18" fill="url(#bg)"/>
+<circle class="o" cx="560" cy="50" r="90" fill="#38bdf8" fill-opacity=".06"/><circle class="o" cx="1090" cy="260" r="110" fill="#a78bfa" fill-opacity=".07" style="animation-delay:-4s"/>
+<text x="62" y="112" class="s" font-size="76" font-weight="800" letter-spacing="2" fill="url(#ac)">KNLPAI</text>
+<text x="66" y="152" class="s" font-size="22" fill="#e2e8f0">Natural language understanding and generation</text>
+<text x="66" y="182" class="s" font-size="16" fill="#94a3b8">Written in KingCobra · function mapping · RAG · dialogue · no C</text>
+<g transform="translate(64,232)"><rect width="42" height="26" rx="13" fill="#ffffff" fill-opacity=".07" stroke="#7dd3fc" stroke-opacity=".35"/><text x="21" y="17" text-anchor="middle" class="m" font-size="12" fill="#bae6fd">en</text></g><g transform="translate(116,232)"><rect width="42" height="26" rx="13" fill="#ffffff" fill-opacity=".07" stroke="#7dd3fc" stroke-opacity=".35"/><text x="21" y="17" text-anchor="middle" class="m" font-size="12" fill="#bae6fd">es</text></g><g transform="translate(168,232)"><rect width="42" height="26" rx="13" fill="#ffffff" fill-opacity=".07" stroke="#7dd3fc" stroke-opacity=".35"/><text x="21" y="17" text-anchor="middle" class="m" font-size="12" fill="#bae6fd">de</text></g><g transform="translate(220,232)"><rect width="42" height="26" rx="13" fill="#ffffff" fill-opacity=".07" stroke="#7dd3fc" stroke-opacity=".35"/><text x="21" y="17" text-anchor="middle" class="m" font-size="12" fill="#bae6fd">hi</text></g><g transform="translate(272,232)"><rect width="42" height="26" rx="13" fill="#ffffff" fill-opacity=".07" stroke="#7dd3fc" stroke-opacity=".35"/><text x="21" y="17" text-anchor="middle" class="m" font-size="12" fill="#bae6fd">zh</text></g><g transform="translate(324,232)"><rect width="42" height="26" rx="13" fill="#ffffff" fill-opacity=".07" stroke="#7dd3fc" stroke-opacity=".35"/><text x="21" y="17" text-anchor="middle" class="m" font-size="12" fill="#bae6fd">ja</text></g><g transform="translate(376,232)"><rect width="42" height="26" rx="13" fill="#ffffff" fill-opacity=".07" stroke="#7dd3fc" stroke-opacity=".35"/><text x="21" y="17" text-anchor="middle" class="m" font-size="12" fill="#bae6fd">ar</text></g><g transform="translate(428,232)"><rect width="42" height="26" rx="13" fill="#ffffff" fill-opacity=".07" stroke="#7dd3fc" stroke-opacity=".35"/><text x="21" y="17" text-anchor="middle" class="m" font-size="12" fill="#bae6fd">ru</text></g>
+<g fill="none" stroke="url(#ac)" stroke-width="2"><path class="f" d="M800 150 L830 150"/><path class="f" d="M970 150 C995 150 985 78 1010 78"/><path class="f" d="M970 150 L1010 150"/><path class="f" d="M970 150 C995 150 985 222 1010 222"/></g>
+<rect x="630" y="126" width="170" height="48" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-opacity=".6"/>
+<text x="715" y="155" text-anchor="middle" class="m" font-size="13" fill="#e2e8f0">"fly to Goa friday"</text>
+<circle cx="900" cy="150" r="70" fill="#0f172a" stroke="url(#ac)" stroke-width="2"/>
+<circle class="f" cx="900" cy="150" r="58" fill="none" stroke="#a78bfa" stroke-opacity=".7"/>
+<text x="900" y="146" text-anchor="middle" class="s" font-size="18" font-weight="700" fill="#f8fafc">NLU</text>
+<text x="900" y="168" text-anchor="middle" class="m" font-size="11" fill="#94a3b8">book_flight</text>
+<g class="p" style="animation-delay:0s"><rect x="1010" y="60" width="150" height="36" rx="9" fill="#0f172a" stroke="#38bdf8" stroke-opacity=".6"/><circle cx="1028" cy="78" r="4" fill="#38bdf8"/><text x="1040" y="82" class="m" font-size="12" fill="#e2e8f0">to=Goa</text></g><g class="p" style="animation-delay:1.3s"><rect x="1010" y="132" width="150" height="36" rx="9" fill="#0f172a" stroke="#a78bfa" stroke-opacity=".6"/><circle cx="1028" cy="150" r="4" fill="#a78bfa"/><text x="1040" y="154" class="m" font-size="12" fill="#e2e8f0">date=Fri</text></g><g class="p" style="animation-delay:2.6s"><rect x="1010" y="204" width="150" height="36" rx="9" fill="#0f172a" stroke="#34d399" stroke-opacity=".6"/><circle cx="1028" cy="222" r="4" fill="#34d399"/><text x="1040" y="226" class="m" font-size="12" fill="#e2e8f0">from=?</text></g>
+</svg>

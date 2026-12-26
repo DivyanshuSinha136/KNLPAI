@@ -1,0 +1,68 @@
+// retrieval: chunking, search, filters, answers, abstention, typo repair, and the dense scores on every KGPU device
+import "common.kc";
+
+fn kb_for_tests() -> *KnKb {
+    let kb = kn_kb_new();
+    kn_kb_load(kb, "data/airline_policy.kb");
+    if (kb->docs->len == 0) { kn_kb_load(kb, "../data/airline_policy.kb"); }
+    return kb;
+}
+fn main() -> int {
+    let kb = kb_for_tests();
+    t_check("documents loaded", kb->docs->len == 8);
+    t_streq("title header", kn_kb_doc(kb, 0)->title, "Baggage allowance");
+    t_streq("metadata", kn_doc_meta(kn_kb_doc(kb, 1), "topic"), "refund");
+    kn_kb_ready(kb);
+    t_check("chunked", kb->chunks->len >= 8 && kb->chunks->len <= 24);
+    // stemming
+    t_streq("stem plural", kn_stem("bags"), "bag"); t_streq("stem cancel", kn_stem("cancelled"), "cancel"); t_streq("stem cancellations", kn_stem("cancellations"), "cancel");
+    t_streq("stem ing/ed", kn_stem("booking"), "book"); t_streq("stem ies", kn_stem("policies"), "policy");
+    // lexical search finds the right document
+    let h = kn_kb_search(kb, "how heavy can the checked baggage be", null, null, 3);
+    t_check("hit", h->len > 0);
+    t_streq("baggage doc first", kn_kb_doc(kb, kn_kb_chunk(kb, kn_hit(h, 0)->chunk)->doc)->title, "Baggage allowance");
+    // a misspelt word still finds it
+    let h2 = kn_kb_search(kb, "when does the airport counter close for check in", null, null, 1);
+    t_streq("check-in doc", kn_kb_doc(kb, kn_kb_chunk(kb, kn_hit(h2, 0)->chunk)->doc)->title, "Online check-in");
+    let a1 = kn_kb_answer(kb, "how heavy can my checked baggge be", null, null, 3, 0.25, 0.35, 2);
+    t_check("typo repaired", a1->found != 0 && kn_contains(a1->text, "15 kg"));
+    t_streq("source of the answer", a1->title, "Baggage allowance");
+    // the answer is the matching sentence, nothing invented
+    let a2 = kn_kb_answer(kb, "how many hours before departure do counters close for domestic flights", null, null, 3, 0.25, 0.35, 1);
+    t_check("extracts the sentence", a2->found != 0 && kn_contains(a2->text, "60 minutes"));
+    t_check("one sentence only", !kn_contains(a2->text, "Online check-in opens"));
+    // abstains when the documents do not cover the question
+    t_check("refuses an unrelated question", kn_kb_answer(kb, "what is the capital of france", null, null, 3, 0.25, 0.35, 2)->found == 0);
+    // filters: metadata from a slot decides between two documents that both mention refunds
+    let f = kn_vals_new(); kn_vals_set(f, "topic", "refund");
+    let ar = kn_kb_answer(kb, "refund", null, f, 3, 0.2, 0.2, 2);
+    t_streq("filter picks the refund document", ar->title, "Refunds and cancellations");
+    let f2 = kn_vals_new(); kn_vals_set(f2, "topic", "delay");
+    t_streq("filter picks the delay document", kn_kb_answer(kb, "refund", null, f2, 3, 0.2, 0.2, 2)->title, "Delays and compensation");
+    // slot-derived terms explain a word the documents do not use
+    let ex = kn_vec_new(); kn_vec_push(ex, "baggage" as int);
+    let al = kn_kb_answer(kb, "how much luggage can i carry", ex, null, 3, 0.25, 0.35, 2);
+    t_check("luggage via the slot term", al->found != 0 && al->title != null && kn_eq(al->title, "Baggage allowance"));
+    let ex0 = kn_vec_new();
+    t_check("in a domain, no slot and unknown words: refused", kn_kb_answer(kb, "do you offer free wifi", ex0, null, 3, 0.25, 0.35, 2)->found == 0);
+    // documents added by hand
+    let kb2 = kn_kb_new(); let d = kn_kb_add(kb2, "Lounge", "The lounge is open from 6 am to 10 pm. Access costs 1,500 rupees."); kn_kb_set_meta(d, "topic", "lounge");
+    t_check("manual document", kn_kb_answer(kb2, "when is the lounge open", null, null, 2, 0.2, 0.3, 1)->found != 0);
+    // dense scores: host reference
+    let qs = kn_split("how heavy can my checked baggage be|what is the refund if i cancel|can my dog fly", '|', true);
+    let dn = kn_kb_dense_cpu(kb, qs); let N = kb->chunks->len;
+    var okd = true; for (q in 0..qs->len) { var best = 0; for (c in 1..N) { if (dn[q * N + c] > dn[q * N + best]) { best = c; } } if (kn_kb_chunk(kb, best)->doc < 0) { okd = false; } }
+    t_check("dense scores computed", okd);
+#ifndef KN_NO_GPU
+    for (dev in 0..kg_device_count()) {
+        let ctx = kg_open(dev); if (ctx == null) { continue; }
+        println("==", kg_describe(ctx));
+        let g = kn_kb_dense_gpu(kb, ctx, qs); t_check("dense batch ran", g != null);
+        if (g == null) { continue; }
+        var worst = 0.0; for (i in 0..qs->len * N) { let dd = kn_absf(g[i] - dn[i]); if (dd > worst) { worst = dd; } }
+        t_check("device agrees with the host (1e-4)", worst < 0.0001);
+        kg_close(ctx);
+    }
+#endif
+    return t_done();
+}

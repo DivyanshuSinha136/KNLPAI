@@ -1,0 +1,240 @@
+// tok.kc -- the tokenizer: text -> tokens with byte offsets.  Words, numbers (digits, 1,000 / 3.5 / 13/12/2026 / 10:30 stay whole),
+// e-mail addresses, URLs, phone numbers, currency symbols, a.m./p.m. and punctuation.   Author: Divyanshu Sinha (MIT License)
+import "util.kc";
+import "uni.kc";
+import "lex.kc";
+
+const KN_T_WORD = 0;
+const KN_T_NUM = 1;
+const KN_T_PUNCT = 2;
+const KN_T_EMAIL = 3;
+const KN_T_URL = 4;
+const KN_T_PHONE = 5;
+const KN_T_SYM = 6;
+
+struct KnToks { n: int, cap: int, txt: *int, lo: *int, hi: *int, kind: *int, src: *u8, lang: int, con: *int, cmask: *int }
+
+fn kn_toks_new(src: *u8) -> *KnToks {
+    let t = kn_alloc(sizeof(KnToks)) as *KnToks;
+    t->cap = 16; t->txt = kn_alloc(t->cap * 8) as *int; t->lo = kn_alloc(t->cap * 8) as *int; t->hi = kn_alloc(t->cap * 8) as *int; t->kind = kn_alloc(t->cap * 8) as *int;
+    t->src = kn_dup(src);
+    return t;
+}
+fn kn_toks_grow(t: *KnToks) {
+    if (t->n < t->cap) { return; }
+    let nc = t->cap * 2;
+    let a = kn_alloc(nc * 8) as *int; let b = kn_alloc(nc * 8) as *int; let c = kn_alloc(nc * 8) as *int; let d = kn_alloc(nc * 8) as *int;
+    memcpy(a as *u8, t->txt as *u8, t->n * 8); memcpy(b as *u8, t->lo as *u8, t->n * 8); memcpy(c as *u8, t->hi as *u8, t->n * 8); memcpy(d as *u8, t->kind as *u8, t->n * 8);
+    kn_free(t->txt as *u8); kn_free(t->lo as *u8); kn_free(t->hi as *u8); kn_free(t->kind as *u8);
+    t->txt = a; t->lo = b; t->hi = c; t->kind = d; t->cap = nc;
+}
+/// append a token whose lowercase text is `text` (copied) and which covers bytes [lo, hi) of the source
+fn kn_toks_add(t: *KnToks, text: *u8, lo: int, hi: int, kind: int) {
+    kn_toks_grow(t);
+    t->txt[t->n] = kn_dup(text) as int; t->lo[t->n] = lo; t->hi[t->n] = hi; t->kind[t->n] = kind; t->n++;
+}
+fn kn_toks_free(t: *KnToks) {
+    if (t == null) { return; }
+    for (i in 0..t->n) { kn_free(t->txt[i] as *u8); }
+    kn_free(t->txt as *u8); kn_free(t->con as *u8); kn_free(t->cmask as *u8); kn_free(t->lo as *u8); kn_free(t->hi as *u8); kn_free(t->kind as *u8); kn_free(t->src); kn_free(t as *u8);
+}
+fn kn_tok(t: *KnToks, i: int) -> *u8 { return t->txt[i] as *u8; }
+/// the original text covered by tokens [a, b)
+fn kn_toks_span(t: *KnToks, a: int, b: int) -> *u8 { return kn_dupn(t->src + t->lo[a], t->hi[b - 1] - t->lo[a]); }
+/// tokens [a, b) joined by single spaces (lowercase)
+fn kn_toks_join(t: *KnToks, a: int, b: int) -> *u8 {
+    let sb = kn_sb_new();
+    for (i in a..b) { if (i > a) { kn_sb_c(sb, ' '); } kn_sb_s(sb, kn_tok(t, i)); }
+    return kn_sb_take(sb);
+}
+
+fn kn_is_urlchar_end(c: int) -> bool { return c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == ')' || c == '"' || c == '\''; }
+
+/// length of an e-mail address starting at i (0 when there is none)
+fn kn_scan_email(s: *u8, i: int) -> int {
+    var j = i;
+    while (s[j] != 0 && (kn_isalnum(s[j]) || s[j] == '.' || s[j] == '_' || s[j] == '+' || s[j] == '-' || s[j] == '%')) { j++; }
+    if (j == i || s[j] != '@') { return 0; }
+    j++; let d0 = j; var dots = 0;
+    while (s[j] != 0 && (kn_isalnum(s[j]) || s[j] == '.' || s[j] == '-')) { if (s[j] == '.') { dots++; } j++; }
+    while (j > d0 && (s[j - 1] == '.' || s[j - 1] == '-')) { if (s[j - 1] == '.') { dots--; } j--; }
+    if (j == d0 || dots < 1) { return 0; }
+    return j - i;
+}
+fn kn_scan_url(s: *u8, i: int) -> int {
+    if (!(strncasecmp_(s + i, "http://") || strncasecmp_(s + i, "https://") || strncasecmp_(s + i, "www."))) { return 0; }
+    var j = i; while (s[j] != 0 && !kn_isspace(s[j])) { j++; }
+    while (j > i && kn_is_urlchar_end(s[j - 1])) { j--; }
+    return j - i;
+}
+fn strncasecmp_(s: *u8, p: *u8) -> bool { let n = strlen(p); for (i in 0..n) { if (kn_lc(s[i]) != p[i]) { return false; } } return true; }
+/// length of a phone number starting at i (0 when none): at least 10 digits, or 7+ with a leading + or parentheses
+fn kn_scan_phone(s: *u8, i: int) -> int {
+    let c = s[i];
+    if (!(kn_isdig(c) || c == '+' || c == '(')) { return 0; }
+    var j = i; var digits = 0; var marks = 0; var last_digit = i;
+    while (s[j] != 0) {
+        let d = s[j];
+        if (kn_isdig(d)) { digits++; last_digit = j; j++; }
+        else if (d == '+' && j == i) { marks++; j++; }
+        else if (d == '(' || d == ')') { marks++; j++; }
+        else if ((d == ' ' || d == '-' || d == '.') && kn_isdig(s[j + 1])) { j++; }
+        else { break; }
+    }
+    if (digits > 15) { return 0; }
+    if (digits >= 10 || (digits >= 7 && marks > 0)) {
+        // a date like 2026-12-13 or 13.12.2026 has few digits; a long digit run followed by a letter is not a phone number
+        if (kn_isalpha(s[last_digit + 1])) { return 0; }
+        return last_digit + 1 - i;
+    }
+    return 0;
+}
+
+fn kn_utf8_sym(s: *u8, i: int) -> int {      // length of a currency symbol (euro, pound, rupee, yen) at i, else 0
+    let a = s[i]; let b = s[i + 1]; let c = s[i + 2];
+    if (a == 0xE2 && b == 0x82 && (c == 0xAC || c == 0xB9)) { return 3; }
+    if (a == 0xC2 && (b == 0xA3 || b == 0xA5)) { return 2; }
+    return 0;
+}
+
+/// the length in bytes of the longest lexicon word of the CJK text at s[i] (0 when none); the lexicons live in lex.kc
+fn kn_cjk_longest(lang: int, s: *u8, i: int) -> int { return kn_lex_cjk_longest(lang, s, i); }
+
+/// append the normalized form of the bytes [a, b) of s: folded letters, ASCII digits
+fn kn_norm_span(s: *u8, a: int, b: int) -> *u8 { return kn_foldn_range(s, a, b); }
+fn kn_foldn_range(s: *u8, a: int, b: int) -> *u8 {
+    let sb = kn_sb_new(); var i = a; var cp = 0;
+    while (i < b) { let l = kn_utf8_next(s, i, &cp); kn_fold_cp(sb, cp); i = i + l; }
+    return kn_sb_take(sb);
+}
+/// the end of the word that starts at i: letters, digits, marks, and an inner ' - _ between alphanumerics
+fn kn_scan_word(s: *u8, i: int) -> int {
+    var j = i; var cp = 0;
+    loop {
+        let l = kn_utf8_next(s, j, &cp); let c = kn_cp_class(cp);
+        if (c == KC_LETTER || c == KC_DIGIT || c == KC_MARK || c == KC_IGNORE) { j = j + l; continue; }
+        if (cp == '\'' || cp == '-' || cp == '_' || cp == 0x2019) {
+            var cp2 = 0; let l2 = kn_utf8_next(s, j + l, &cp2); let c2 = kn_cp_class(cp2);
+            if ((c2 == KC_LETTER || c2 == KC_DIGIT) && j > i) { j = j + l + l2; continue; }
+        }
+        break;
+    }
+    return j;
+}
+
+/// split `text` into tokens of the given language (KL_*).  The token text is folded (lowercase, no diacritics, ASCII digits); offsets index the original text.
+/// Chinese and Japanese have no spaces: lexicon words are one token, other Han and Hiragana characters one token each, Katakana runs one token.
+fn kn_tokenize_lang(text: *u8, lang: int) -> *KnToks {
+    let t = kn_toks_new(text); t->lang = lang;
+    let s = t->src; let n = strlen(s); var i = 0; var cp = 0;
+    while (i < n) {
+        let c = s[i] as int;
+        if (c < 128 && kn_isspace(c)) { i++; continue; }
+        if (c < 128) {                           // ASCII-initial protected spans
+            var len = kn_scan_url(s, i);
+            if (len > 0) { let x = kn_lowern(s + i, len); kn_toks_add(t, x, i, i + len, KN_T_URL); kn_free(x); i = i + len; continue; }
+            if (kn_isalnum(c)) { len = kn_scan_email(s, i); if (len > 0) { let x = kn_lowern(s + i, len); kn_toks_add(t, x, i, i + len, KN_T_EMAIL); kn_free(x); i = i + len; continue; } }
+            if (kn_isdig(c) || c == '+' || c == '(') { len = kn_scan_phone(s, i); if (len > 0) { let x = kn_dupn(s + i, len); kn_toks_add(t, x, i, i + len, KN_T_PHONE); kn_free(x); i = i + len; continue; } }
+            // a.m. / p.m.
+            if ((kn_lc(c) == 'a' || kn_lc(c) == 'p') && s[i + 1] == '.' && kn_lc(s[i + 2]) == 'm' && !kn_isalnum(s[i + 4]) && (i == 0 || !kn_isalnum(s[i - 1]))) {
+                let hasdot = s[i + 3] == '.';
+                let x = kn_dupn(s + i, 1); x[0] = kn_lc(c) as u8;
+                let y = kn_cat(x, "m"); kn_toks_add(t, y, i, i + (hasdot ? 4 : 3), KN_T_WORD); kn_free(x); kn_free(y); i = i + (hasdot ? 4 : 3); continue;
+            }
+        }
+        let l = kn_utf8_next(s, i, &cp); let cls = kn_cp_class(cp);
+        if (cls == KC_SPACE || cls == KC_IGNORE || cls == KC_MARK) { i = i + l; continue; }
+        if (cls == KC_SYM) { let x = kn_dupn(s + i, l); kn_toks_add(t, x, i, i + l, KN_T_SYM); kn_free(x); i = i + l; continue; }
+        if (cls == KC_DIGIT) {                   // number-like: digits (any script) with inner , . : / - between digits
+            var j = i;
+            loop {
+                var cq = 0; var lq = kn_utf8_next(s, j, &cq);
+                while (kn_cp_class(cq) == KC_DIGIT) { j = j + lq; lq = kn_utf8_next(s, j, &cq); }
+                var c2 = 0; let l2 = kn_utf8_next(s, j + lq, &c2);
+                let sep = cq == ',' || cq == '.' || cq == ':' || cq == '/' || cq == '-' || cq == 0xFF1A || cq == 0x066B || cq == 0x066C;
+                if (sep && kn_cp_class(c2) == KC_DIGIT) { j = j + lq; continue; }
+                break;
+            }
+            let x = kn_norm_span(s, i, j);
+            for (q in 0..strlen(x)) { if (x[q] == 0xA0 || false) { } }
+            kn_toks_add(t, x, i, j, KN_T_NUM); kn_free(x); i = j; continue;
+        }
+        if (cls == KC_HAN || cls == KC_HIRA) {   // CJK: the longest lexicon word, else one character
+            let ll = kn_cjk_longest(lang, s, i);
+            let len = ll > 0 ? ll : l;
+            let x = kn_norm_span(s, i, i + len); kn_toks_add(t, x, i, i + len, KN_T_WORD); kn_free(x); i = i + len; continue;
+        }
+        if (cls == KC_KATA) {                    // a run of Katakana (with the prolonged sound mark) is one word
+            var j = i; var cq = 0; var lq = l;
+            while (kn_cp_class(cq) == KC_KATA || j == i) { j = j + lq; lq = kn_utf8_next(s, j, &cq); if (kn_cp_class(cq) != KC_KATA && cq != 0x30FC) { break; } }
+            let x = kn_norm_span(s, i, j); kn_toks_add(t, x, i, j, KN_T_WORD); kn_free(x); i = j; continue;
+        }
+        if (cls == KC_LETTER) {
+            let j = kn_scan_word(s, i);
+            let x = kn_norm_span(s, i, j);
+            if (strlen(x) > 0) { kn_toks_add(t, x, i, j, KN_T_WORD); }
+            kn_free(x); i = j; continue;
+        }
+        // punctuation: a leading '-' or '.' directly before a digit joins the number
+        if (c < 128 && (c == '-' || c == '.') && kn_isdig(s[i + 1]) && (i == 0 || !kn_isalnum(s[i - 1]))) {
+            var j = i + 1;
+            loop { while (kn_isdig(s[j])) { j++; } if ((s[j] == '.' || s[j] == ',') && kn_isdig(s[j + 1]) && c == '-') { j++; continue; } break; }
+            let x = kn_dupn(s + i, j - i); kn_toks_add(t, x, i, j, KN_T_NUM); kn_free(x); i = j; continue;
+        }
+        let x = kn_foldn_range(s, i, i + l);
+        // fullwidth punctuation reads as its ASCII form (！ -> !, ？ -> ?, ： -> :, ， -> ,)
+        if (cp >= 0xFF01 && cp <= 0xFF5E) { kn_free(x); let y = kn_dupn(s, 0); kn_free(y); let z = kn_alloc(2); z[0] = (cp - 0xFF01 + 0x21) as u8; kn_toks_add(t, z, i, i + l, KN_T_PUNCT); kn_free(z); i = i + l; continue; }
+        if (cp == 0x3002) { kn_toks_add(t, ".", i, i + l, KN_T_PUNCT); kn_free(x); i = i + l; continue; }
+        if (cp == 0x3001 || cp == 0x060C) { kn_toks_add(t, ",", i, i + l, KN_T_PUNCT); kn_free(x); i = i + l; continue; }
+        if (cp == 0x061F) { kn_toks_add(t, "?", i, i + l, KN_T_PUNCT); kn_free(x); i = i + l; continue; }
+        if (cp == 0x0964) { kn_toks_add(t, ".", i, i + l, KN_T_PUNCT); kn_free(x); i = i + l; continue; }
+        kn_toks_add(t, x, i, i + l, KN_T_PUNCT); kn_free(x); i = i + l;
+    }
+    return t;
+}
+/// split `text` into tokens, detecting its language first
+fn kn_tokenize(text: *u8) -> *KnToks { return kn_tokenize_lang(text, kn_detect_lang(text)); }
+
+/// does a new sentence start at text[k]?  A capital letter, a digit, an opening quote or mark (¿ ¡ « „), a letter of a script without capitals
+/// (Devanagari, Arabic, Chinese, Japanese), or the end of the text.
+fn kn_sentence_start(text: *u8, k: int) -> bool {
+    let c = text[k] as int; if (c == 0) { return true; }
+    if (c < 0x80) { return kn_isupper(c) || kn_isdig(c) || c == '"' || c == '(' || c == '\''; }
+    var cp = 0; kn_utf8_next(text, k, &cp);
+    let cl = kn_cp_class(cp);
+    if (cl == KC_DIGIT || cl == KC_PUNCT || cl == KC_HAN || cl == KC_HIRA || cl == KC_KATA) { return true; }
+    if (cl != KC_LETTER) { return false; }
+    if (cp >= 0x600 && cp <= 0x6FF) { return true; }             // Arabic
+    if (cp >= 0x900 && cp <= 0x97F) { return true; }             // Devanagari
+    if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) { return true; } // Latin-1 capitals
+    if (cp >= 0x100 && cp <= 0x17F) { return cp % 2 == 0; }      // Latin Extended-A: capitals are the even code points (close enough)
+    if (cp >= 0x400 && cp <= 0x42F) { return true; }             // Cyrillic capitals
+    return false;
+}
+/// split text into sentences: after . ! ? (and ؟ । ॥) followed by a space and the start of a sentence, and after 。！？ whatever follows
+/// (not after a digit-dot-digit such as 3.5)
+fn kn_sentences(text: *u8) -> *KnVec {
+    let out = kn_vec_new(); let n = strlen(text); var start = 0; var i = 0;
+    while (i < n) {
+        let c = text[i] as int; var tl = 0; var hard = false;
+        if (c == '.' || c == '!' || c == '?') { tl = 1; }
+        else if (c == 0xD8 && text[i + 1] == 0x9F) { tl = 2; }
+        else if (c == 0xE0 && text[i + 1] == 0xA5 && (text[i + 2] == 0xA4 || text[i + 2] == 0xA5)) { tl = 3; }
+        else if (c == 0xE3 && text[i + 1] == 0x80 && text[i + 2] == 0x82) { tl = 3; hard = true; }
+        else if (c == 0xEF && text[i + 1] == 0xBC && (text[i + 2] == 0x81 || text[i + 2] == 0x9F)) { tl = 3; hard = true; }
+        if (tl == 0) { i++; continue; }
+        var j = i + tl; while (text[j] == '.' || text[j] == '!' || text[j] == '?' || text[j] == '"' || text[j] == '\'') { j++; }
+        if (hard) { while (text[j] == 0xE3 && text[j + 1] == 0x80 && (text[j + 2] == 0x8D || text[j + 2] == 0x8F)) { j = j + 3; } }       // closing 」 』
+        if (hard || text[j] == 0 || kn_isspace(text[j])) {
+            var k = j; while (kn_isspace(text[k])) { k++; }
+            if ((hard || kn_sentence_start(text, k)) && j > start) {
+                let piece = kn_dupn(text + start, j - start); let tr = kn_trim(piece); kn_free(piece);
+                if (strlen(tr) > 0) { kn_vec_push(out, tr as int); } else { kn_free(tr); }
+                start = k;
+            }
+        }
+        i = j > i ? j : i + 1;
+    }
+    if (start < n) { let piece = kn_dupn(text + start, n - start); let tr = kn_trim(piece); kn_free(piece); if (strlen(tr) > 0) { kn_vec_push(out, tr as int); } else { kn_free(tr); } }
+    return out;
+}

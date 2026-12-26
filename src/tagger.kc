@@ -1,0 +1,171 @@
+// tagger.kc -- the slot tagger: BIO labels over tokens (O, B-slot, I-slot), an averaged structured perceptron with hashed features
+// (words, neighbours, prefixes/suffixes, shape, the entity candidates covering the token) and Viterbi decoding with learned
+// transition scores and hard BIO constraints.   Author: Divyanshu Sinha (MIT License)
+import "intent.kc";
+
+struct KnTagger { nh: int, nl: int, nslots: int, w: *f32, u: *f32, tr: *f32, tu: *f32, count: int }
+
+fn kn_tag_label_o() -> int { return 0; }
+fn kn_tag_b(slot: int) -> int { return 1 + 2 * slot; }
+fn kn_tag_i(slot: int) -> int { return 2 + 2 * slot; }
+fn kn_tag_slot(label: int) -> int { return label == 0 ? -1 : (label - 1) / 2; }
+fn kn_tag_is_b(label: int) -> bool { return label > 0 && (label - 1) % 2 == 0; }
+fn kn_tag_is_i(label: int) -> bool { return label > 0 && (label - 1) % 2 == 1; }
+
+fn kn_tg_new(nh: int, nslots: int) -> *KnTagger {
+    let g = kn_alloc(sizeof(KnTagger)) as *KnTagger;
+    g->nh = nh; g->nslots = nslots; g->nl = 1 + 2 * nslots;
+    g->w = kn_alloc(nh * g->nl * 4) as *f32; g->u = kn_alloc(nh * g->nl * 4) as *f32;
+    g->tr = kn_alloc((g->nl + 1) * g->nl * 4) as *f32; g->tu = kn_alloc((g->nl + 1) * g->nl * 4) as *f32;
+    g->count = 1;
+    return g;
+}
+fn kn_tg_free(g: *KnTagger) { if (g == null) { return; } kn_free(g->w as *u8); kn_free(g->u as *u8); kn_free(g->tr as *u8); kn_free(g->tu as *u8); kn_free(g as *u8); }
+
+fn kn_fh(prefix: *u8, a: *u8) -> int { return kn_hash2(kn_hash(prefix), a); }
+fn kn_fh2(prefix: *u8, a: *u8, b: *u8) -> int { return kn_hash2(kn_hash2(kn_hash2(kn_hash(prefix), a), "\x01"), b); }
+
+/// the feature lists of every token: feats[i] is a KnVec of hashed indices (< nh)
+fn kn_tag_features(d: *KnDomain, t: *KnToks, all: *KnVec, nh: int) -> *KnVec {
+    let n = t->n; let out = kn_vec_new();
+    // normalized words and the entity kinds covering each token
+    let wn = kn_alloc((n + 4) * 8) as *int;
+    for (i in 0..n) { wn[i] = kn_norm_tok(kn_tok(t, i), t->kind[i]) as int; }
+    let cov = kn_alloc((n + 1) * 8) as *int;
+    for (i in 0..n) { cov[i] = kn_vec_new() as int; }
+    for (k in 0..all->len) {
+        let e = kn_ent_at(all, k);
+        for (p in e->lo..e->hi) { kn_vec_push(cov[p] as *KnVec, e->kind * 2 + (p == e->lo ? 0 : 1)); }
+    }
+    for (i in 0..n) {
+        let f = kn_vec_new();
+        let w0 = wn[i] as *u8;
+        let wm1 = i >= 1 ? wn[i - 1] as *u8 : "<s>"; let wm2 = i >= 2 ? wn[i - 2] as *u8 : "<s>";
+        let wp1 = i + 1 < n ? wn[i + 1] as *u8 : "</s>"; let wp2 = i + 2 < n ? wn[i + 2] as *u8 : "</s>";
+        kn_vec_push(f, kn_hash("bias") % nh);
+        kn_vec_push(f, kn_fh("w0", w0) % nh); kn_vec_push(f, kn_fh("w-1", wm1) % nh); kn_vec_push(f, kn_fh("w+1", wp1) % nh);
+        kn_vec_push(f, kn_fh("w-2", wm2) % nh); kn_vec_push(f, kn_fh("w+2", wp2) % nh);
+        kn_vec_push(f, kn_fh2("w-1w0", wm1, w0) % nh); kn_vec_push(f, kn_fh2("w0w+1", w0, wp1) % nh); kn_vec_push(f, kn_fh2("w-2w-1", wm2, wm1) % nh);
+        kn_vec_push(f, kn_hash2(kn_hash2(kn_hash2(kn_hash2(kn_hash("w-2w-1w0"), wm2), wm1), "\x01"), w0) % nh);
+        let L = strlen(w0);
+        if (L >= 4) { let a = kn_dupn(w0, 3); kn_vec_push(f, kn_fh("p3", a) % nh); kn_free(a); kn_vec_push(f, kn_fh("s3", w0 + L - 3) % nh); }
+        if (L >= 3) { kn_vec_push(f, kn_fh("s2", w0 + L - 2) % nh); }
+        let src = t->src + t->lo[i];
+        if (kn_isupper(src[0]) && i > 0) { kn_vec_push(f, kn_hash("cap") % nh); }
+        if (kn_isupper(src[0])) { kn_vec_push(f, kn_hash("cap0") % nh); }
+        var hasd = false; for (c in 0..L) { if (kn_isdig(w0[c]) || w0[c] == '0') { hasd = true; } }
+        if (hasd) { kn_vec_push(f, kn_hash("hasd") % nh); }
+        let ks = itoa(t->kind[i]); kn_vec_push(f, kn_fh("kind", ks) % nh); kn_free(ks);
+        if (i == 0) { kn_vec_push(f, kn_hash("first") % nh); }
+        if (i == n - 1) { kn_vec_push(f, kn_hash("last") % nh); }
+        // entity candidates covering this token (B/I), and the neighbours' coverage
+        let cv = cov[i] as *KnVec;
+        for (k in 0..cv->len) {
+            let ek = itoa(cv->p[k]);
+            kn_vec_push(f, kn_fh("e0", ek) % nh);
+            kn_vec_push(f, kn_fh2("e0w-1", ek, wm1) % nh); kn_vec_push(f, kn_fh2("e0w-2", ek, wm2) % nh);
+            kn_vec_push(f, kn_fh2("e0w+1", ek, wp1) % nh);
+            kn_vec_push(f, kn_hash2(kn_hash2(kn_hash2(kn_hash2(kn_hash("e0w-2w-1"), ek), "\x01"), wm2), wm1) % nh);
+            kn_free(ek);
+        }
+        if (i >= 1) { let pc = cov[i - 1] as *KnVec; for (k in 0..pc->len) { let ek = itoa(pc->p[k] / 2); kn_vec_push(f, kn_fh("e-1", ek) % nh); kn_free(ek); } }
+        if (i + 1 < n) { let nc = cov[i + 1] as *KnVec; for (k in 0..nc->len) { let ek = itoa(nc->p[k] / 2); kn_vec_push(f, kn_fh("e+1", ek) % nh); kn_free(ek); } }
+        kn_vec_push(out, f as int);
+    }
+    for (i in 0..n) { kn_free(wn[i] as *u8); kn_vec_free(cov[i] as *KnVec); }
+    kn_free(wn as *u8); kn_free(cov as *u8);
+    return out;
+}
+fn kn_tag_features_free(fs: *KnVec) { for (i in 0..fs->len) { kn_vec_free(fs->p[i] as *KnVec); } kn_vec_free(fs); }
+
+fn kn_label_allowed(prev: int, cur: int) -> bool {     // prev = -1 at the start of the sentence
+    if (!kn_tag_is_i(cur)) { return true; }
+    if (prev < 0 || prev == 0) { return false; }
+    return kn_tag_slot(prev) == kn_tag_slot(cur);
+}
+
+/// the best label sequence; the result has n entries (caller frees).  `fs` are the token feature lists.
+fn kn_tg_decode(g: *KnTagger, fs: *KnVec) -> *int {
+    let n = fs->len; let L = g->nl;
+    let out = kn_alloc((n + 1) * 8) as *int;
+    if (n == 0) { return out; }
+    let sc = kn_alloc(n * L * 8) as *float; let bp = kn_alloc(n * L * 8) as *int;
+    let em = kn_alloc(L * 8) as *float;
+    for (i in 0..n) {
+        for (y in 0..L) { em[y] = 0.0; }
+        let f = fs->p[i] as *KnVec;
+        for (k in 0..f->len) { let row = f->p[k] * L; for (y in 0..L) { em[y] += g->w[row + y]; } }
+        for (y in 0..L) {
+            if (i == 0) {
+                if (!kn_label_allowed(-1, y)) { sc[y] = -1000000000.0; } else { sc[y] = em[y] + g->tr[L * L + y]; }
+                bp[y] = -1;
+            } else {
+                var best = -1000000000.0; var bi = 0;
+                for (q in 0..L) {
+                    if (!kn_label_allowed(q, y)) { continue; }
+                    let s = sc[(i - 1) * L + q] + g->tr[q * L + y];
+                    if (s > best) { best = s; bi = q; }
+                }
+                sc[i * L + y] = best + em[y]; bp[i * L + y] = bi;
+            }
+        }
+    }
+    var best = -1000000000.0; var by = 0;
+    for (y in 0..L) { if (sc[(n - 1) * L + y] > best) { best = sc[(n - 1) * L + y]; by = y; } }
+    var i = n - 1; var y = by;
+    while (i >= 0) { out[i] = y; y = bp[i * L + y]; i--; }
+    kn_free(sc as *u8); kn_free(bp as *u8); kn_free(em as *u8);
+    return out;
+}
+
+/// one perceptron update for a sentence whose predicted labels differ from the gold ones
+fn kn_tg_update(g: *KnTagger, fs: *KnVec, gold: *int, pred: *int) -> bool {
+    let n = fs->len; let L = g->nl; var wrong = false;
+    let c = g->count as float;
+    for (i in 0..n) {
+        if (gold[i] != pred[i]) {
+            wrong = true;
+            let f = fs->p[i] as *KnVec;
+            for (k in 0..f->len) {
+                let row = f->p[k] * L;
+                g->w[row + gold[i]] += 1.0; g->u[row + gold[i]] += c;
+                g->w[row + pred[i]] -= 1.0; g->u[row + pred[i]] -= c;
+            }
+        }
+        let pg = i == 0 ? L : gold[i - 1]; let pp = i == 0 ? L : pred[i - 1];
+        if (pg != pp || gold[i] != pred[i]) {
+            g->tr[pg * L + gold[i]] += 1.0; g->tu[pg * L + gold[i]] += c;
+            g->tr[pp * L + pred[i]] -= 1.0; g->tu[pp * L + pred[i]] -= c;
+        }
+    }
+    return wrong;
+}
+/// averaging: w <- w - u / count
+fn kn_tg_average(g: *KnTagger) {
+    let c = g->count as float;
+    for (i in 0..g->nh * g->nl) { g->w[i] = g->w[i] - g->u[i] / c; g->u[i] = 0.0; }
+    for (i in 0..(g->nl + 1) * g->nl) { g->tr[i] = g->tr[i] - g->tu[i] / c; g->tu[i] = 0.0; }
+}
+/// train on sentences (feature lists FS[i], gold label arrays GOLD[i]) for `epochs` passes; returns the token accuracy of the last pass
+fn kn_tg_train(g: *KnTagger, FS: *KnVec, GOLD: *KnVec, epochs: int, rng: *KnRng) -> float {
+    let n = FS->len; let order = kn_alloc(n * 8) as *int; for (i in 0..n) { order[i] = i; }
+    var acc = 0.0;
+    for (ep in 0..epochs) {
+        kn_shuffle(rng, order, n);
+        var wrongtok = 0; var tot = 0;
+        for (oi in 0..n) {
+            let i = order[oi]; let fs = FS->p[i] as *KnVec; let gold = GOLD->p[i] as *int;
+            let pred = kn_tg_decode(g, fs);
+            for (k in 0..fs->len) { tot++; if (pred[k] != gold[k]) { wrongtok++; } }
+            kn_tg_update(g, fs, gold, pred);
+            g->count++;
+            kn_free(pred as *u8);
+        }
+        acc = 1.0 - wrongtok as float / tot as float;
+        if (kn_verbose != 0 && (ep % 5 == 4 || ep == epochs - 1)) { println(f"  tagger epoch {ep + 1}: token accuracy {acc}"); }
+        if (wrongtok == 0) { break; }
+    }
+    kn_free(order as *u8);
+    kn_tg_average(g);
+    return acc;
+}

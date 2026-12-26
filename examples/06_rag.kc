@@ -1,0 +1,22 @@
+// 06_rag -- answers from documents: retrieval, slot filters, extractive answers with their source, refusal.   kcs run examples/06_rag.kc
+import "../knlpai.kc";
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    println("--- a knowledge base on its own");
+    let kb = kn_kb_new();
+    println("documents:", kn_kb_load(kb, "data/airline_policy.kb"));
+    let qs = kn_split("how heavy can my checked baggge be|how many hours before departure does online check in open|do you offer free wifi", '|', true);
+    for (i in 0..qs->len) {
+        let a = kn_kb_answer(kb, kn_vec_str(qs, i), null, null, 3, 0.25, 0.4, 2);       // min_score 0.25, min_coverage 0.4, two sentences at most
+        println(f"Q: {kn_vec_str(qs, i)}");
+        println(a->found != 0 ? f"A: {a->text}   [{a->title}, score {a->score}]" : "A: (not in the documents)");
+    }
+    println("--- with a domain: the slots found by the NLU sharpen and filter the search");
+    let ai = kn_ai_train(kn_domain_load("data/airline.knl"), kn_train_opts());
+    kn_ai_load_kb(ai, "data/airline_policy.kb");
+    let dl = kn_dialog_new(ai);
+    let turns = kn_split("how much luggage can i carry|can i bring my dog on the plane|what is the refund policy|when does check in close|what is the capital of france", '|', true);
+    for (i in 0..turns->len) { let u = kn_vec_str(turns, i); println("you:", u); println("bot:", kn_dialog_say(dl, u)); }
+    return 0;
+}

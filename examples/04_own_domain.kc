@@ -1,0 +1,16 @@
+// 04_own_domain -- a domain written in a string: smart-home commands.   kcs run examples/04_own_domain.kc
+import "../knlpai.kc";
+
+var SRC: *u8 = "domain home\nentity device: light = lights, lamp | fan | heater | tv = television\nentity room: kitchen | bedroom = bed room | living room = lounge, hall\nslot device: device\nslot room: room\nslot level: percent\nslot wait: duration\nintent turn_on\n  requires: device\n  optional: room, wait\n  example: turn on the [lights](device) in the [kitchen](room)\n  example: switch on the [fan](device)\n  example: please turn on the [tv](device) in the [living room](room)\n  example: start the [heater](device) in the [bedroom](room) in [10 minutes](wait)\n  example: put on the [lamp](device) in the [hall](room)\n  example: turn the [tv](device) on\n  example: switch the [lights](device) on in the [bedroom](room)\n  example: turn the [fan](device) on in [5 minutes](wait)\nintent turn_off\n  requires: device\n  optional: room, wait\n  example: turn off the [lights](device) in the [bedroom](room)\n  example: switch off the [fan](device)\n  example: switch the [fan](device) off\n  example: turn the [lights](device) off in [1 hour](wait)\n  example: please switch the [heater](device) off in [30 minutes](wait)\n  example: shut down the [tv](device) in [2 hours](wait)\n  example: stop the [heater](device) in the [kitchen](room)\n  example: turn the [tv](device) off\n  example: switch the [lamp](device) off in the [hall](room)\n  example: turn the [fan](device) off in [20 minutes](wait)\nintent dim\n  requires: device, level\n  example: dim the [lights](device) to [30%](level)\n  example: set the [lamp](device) to [50 percent](level)\n  example: make the [lights](device) [80%](level) bright\nintent out_of_scope\n  example: what is the time\n  example: tell me a story\n  example: sing me a song\n  example: play some music\n  example: what is the weather today\n  example: who are you\n  example: how tall is mount everest\nact turn_on\n  template: Turning on the {device}{if room} in the {room}{end}{if wait}, in {wait}{end}.\nact turn_off\n  template: Turning off the {device}{if room} in the {room}{end}{if wait}, in {wait}{end}.\nact dim\n  template: Setting the {device} to {level}.\nact fallback\n  template: I can switch devices on and off and dim lights.\n";
+
+fn main() -> int {
+    let dom = kn_domain_parse(SRC);
+    if (dom == null) { println("error:", kn_error()); return 1; }
+    let ai = kn_ai_train(dom, kn_train_opts());
+    let lines = kn_split("turn on the television in the lounge|please switch the lamp off in 2 hours|dim the lights to 40 percent|sing me a song", '|', true);
+    for (i in 0..lines->len) {
+        let f = kn_ai_parse(ai, kn_vec_str(lines, i));
+        println(kn_vec_str(lines, i), "=>", f->name, "|", kn_ai_reply_to(ai, f));
+    }
+    return 0;
+}

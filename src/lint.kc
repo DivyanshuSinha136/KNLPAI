@@ -1,0 +1,158 @@
+// lint.kc -- a linter for domains: it reads a .knl domain the way the trainer will and reports what would silently make the model worse.
+// Levels: 2 = error (the model cannot do what the file says), 1 = warning (it will probably underperform), 0 = note.
+// Author: Divyanshu Sinha (MIT License)
+import "gen.kc";
+import "fnmap.kc";
+
+struct KnLint { level: int, msg: *u8 }
+fn kn_lint_add(out: *KnVec, level: int, msg: *u8) { let l = kn_alloc(sizeof(KnLint)) as *KnLint; l->level = level; l->msg = msg; kn_vec_push(out, l as int); }
+fn kn_lint_at(v: *KnVec, i: int) -> *KnLint { return v->p[i] as *KnLint; }
+fn kn_lint_count(v: *KnVec, level: int) -> int { var n = 0; for (i in 0..v->len) { if (kn_lint_at(v, i)->level == level) { n++; } } return n; }
+fn kn_lint_free(v: *KnVec) { if (v == null) { return; } for (i in 0..v->len) { let l = kn_lint_at(v, i); kn_free(l->msg); kn_free(l as *u8); } kn_vec_free(v); }
+
+/// the names used by {..} directives of a template (without filters), ignoring {if}/{else}/{end}
+fn kn_template_names(tpl: *u8, out: *KnVec) {
+    var i = 0; let n = strlen(tpl);
+    while (i < n) {
+        if (tpl[i] == '\\') { i = i + 2; continue; }
+        if (tpl[i] == '{') {
+            var j = i + 1; while (j < n && tpl[j] != '}') { j++; }
+            if (j >= n) { return; }
+            let raw = kn_trimn(tpl + i + 1, j - i - 1);
+            if (!kn_eq(raw, "else") && !kn_eq(raw, "end")) {
+                var name = raw;
+                if (kn_starts(raw, "if ")) { name = raw + 3; while (name[0] == ' ' || name[0] == '!') { name++; } }
+                var e = 0; while (name[e] != 0 && name[e] != ':') { e++; }
+                let nm = kn_trimn(name, e);
+                if (strlen(nm) > 0 && kn_vec_find(out, nm) < 0) { kn_vec_push(out, nm as int); } else { kn_free(nm); }
+            }
+            kn_free(raw); i = j + 1; continue;
+        }
+        i++;
+    }
+}
+fn kn_is_builtin_name(n: *u8) -> bool {
+    return kn_eq(n, "result") || kn_eq(n, "error") || kn_eq(n, "function") || kn_eq(n, "answer") || kn_eq(n, "title") || kn_eq(n, "source") || kn_eq(n, "sources") || kn_eq(n, "score") || kn_eq(n, "query");
+}
+
+fn kn_lint_lang_on(d: *KnDomain, l: int) -> bool { return ((d->langs >> l) & 1) != 0; }
+/// language tags: wording in a language the domain does not reply in, and languages of `langs:` that an act or a question does not cover
+fn kn_lint_langs(d: *KnDomain, out: *KnVec) {
+    for (ai in 0..d->acts->len) {
+        let a = kn_dom_act(d, ai); var tagged = false; var neutral = false;
+        var have = 0;
+        for (t in 0..a->tpl->len) { let l = a->tpl_lang->p[t]; if (l < 0) { neutral = true; } else { tagged = true; have = have | (1 << l); } }
+        for (s in 0..a->says->len) { let l = (a->says->p[s] as *KnSay)->lang; if (l < 0) { neutral = true; } else { tagged = true; have = have | (1 << l); } }
+        if (!tagged) { continue; }
+        for (l in 0..KL_COUNT) {
+            let on = kn_lint_lang_on(d, l); let has = ((have >> l) & 1) != 0;
+            if (has && !on) { kn_lint_add(out, 1, sprintf("act '%s' has wording for %s, which is not in 'langs:' (it will never be used)", a->name, kn_lang_name(l))); }
+            if (on && !has && !neutral) { kn_lint_add(out, 1, sprintf("act '%s' has no wording for %s: replies in that language will fall back to %s", a->name, kn_lang_name(l), kn_lang_name(d->deflang))); }
+        }
+    }
+    for (ii in 0..d->intents->len) {
+        let it = kn_dom_intent(d, ii);
+        for (a in 0..it->req->len) {
+            let slot = it->req->p[a]; var have = 0; var neutral = false; var tagged = false;
+            for (q in 0..it->ask_slot->len) {
+                if (it->ask_slot->p[q] != slot) { continue; }
+                let l = it->ask_lang->p[q]; if (l < 0) { neutral = true; } else { tagged = true; have = have | (1 << l); }
+            }
+            if (!tagged) { continue; }
+            for (l in 0..KL_COUNT) {
+                let on = kn_lint_lang_on(d, l); let has = ((have >> l) & 1) != 0;
+                if (has && !on) { kn_lint_add(out, 1, sprintf("intent '%s': 'ask.%s %s:' is for a language that is not in 'langs:'", it->name, kn_lang_name(l), kn_dom_slot(d, slot)->name)); }
+                if (on && !has && !neutral) { kn_lint_add(out, 0, sprintf("intent '%s': no question for slot '%s' in %s, the built-in one will be asked", it->name, kn_dom_slot(d, slot)->name, kn_lang_name(l))); }
+            }
+        }
+    }
+}
+
+fn kn_domain_lint(d: *KnDomain) -> *KnVec {
+    let out = kn_vec_new(); let ns = d->slots->len; let ni = d->intents->len;
+    let annotated = kn_alloc((ns + 1) * 8) as *int;               // slot -> number of annotated examples
+    let allowed = kn_alloc((ns + 1) * 8) as *int;                 // slot -> intents that allow it
+    var has_oos = false;
+    for (ii in 0..ni) {
+        let it = kn_dom_intent(d, ii);
+        if (kn_eq(it->name, "out_of_scope")) { has_oos = true; }
+        if (it->ex->len == 0) { kn_lint_add(out, 2, sprintf("intent '%s' has no examples: it can never be recognized", it->name)); }
+        else if (it->ex->len < 3 && !kn_eq(it->name, "out_of_scope")) { kn_lint_add(out, 1, sprintf("intent '%s' has only %d example(s): aim for at least 5 varied ones", it->name, it->ex->len)); }
+        for (a in 0..it->req->len) { allowed[it->req->p[a]]++; }
+        for (a in 0..it->opt->len) { allowed[it->opt->p[a]]++; }
+        for (a in 0..it->req->len) {
+            var has_ask = false; for (q in 0..it->ask_slot->len) { if (it->ask_slot->p[q] == it->req->p[a]) { has_ask = true; } }
+            if (!has_ask) { kn_lint_add(out, 0, sprintf("intent '%s': no 'ask %s:' question, the generic \"What is the %s?\" will be used", it->name, kn_dom_slot(d, it->req->p[a])->name, kn_dom_slot(d, it->req->p[a])->name)); }
+        }
+        let anyslots = it->req->len + it->opt->len > 0;
+        for (e in 0..it->ex->len) {
+            let ex = kn_dom_example(it, e);
+            for (k in 0..ex->nsp) {
+                let si = ex->sp_slot[k]; annotated[si]++;
+                if (anyslots && !kn_intent_allows(it, si)) { kn_lint_add(out, 2, sprintf("intent '%s': example \"%s\" annotates slot '%s', which the intent neither requires nor lists as optional (the tagger will learn it but the frame will drop it)", it->name, ex->text, kn_dom_slot(d, si)->name)); }
+            }
+            // the same text under another intent
+            for (jj in ii..ni) {
+                let it2 = kn_dom_intent(d, jj);
+                for (f in (jj == ii ? e + 1 : 0)..it2->ex->len) { if (kn_eqi(kn_dom_example(it2, f)->text, ex->text)) { kn_lint_add(out, jj == ii ? 0 : 2, sprintf("the example \"%s\" appears %s", ex->text, jj == ii ? "twice in one intent" : "under two intents ('" ) ); if (jj != ii) { kn_lint_add(out, 2, sprintf("   ... '%s' and '%s': one of them is mislabeled", it->name, it2->name)); } } }
+            }
+        }
+        // an intent with a function or rag block needs nothing more here; otherwise it needs an act to answer with
+        let hasact = kn_act_index(d, it->name) >= 0 || kn_func_for_intent(d, ii) >= 0 || kn_rag_for_intent(d, ii) >= 0;
+        if (!hasact && !kn_eq(it->name, "out_of_scope")) { kn_lint_add(out, 1, sprintf("intent '%s' has no act of the same name (and no function or rag block): replies to it will just say \"Done.\"", it->name)); }
+    }
+    for (si in 0..ns) {
+        let sl = kn_dom_slot(d, si);
+        if (allowed[si] == 0 && ni > 0) { kn_lint_add(out, 1, sprintf("slot '%s' is not used by any intent", sl->name)); }
+        else if (annotated[si] == 0) { kn_lint_add(out, 1, sprintf("slot '%s' is never annotated in an example: the tagger cannot learn where it appears (only the entity back-off can fill it)", sl->name)); }
+        else if (annotated[si] < 3) { kn_lint_add(out, 0, sprintf("slot '%s' is annotated in only %d example(s)", sl->name, annotated[si])); }
+    }
+    if (!has_oos) { kn_lint_add(out, 0, "no 'out_of_scope' intent: with few intents the classifier is overconfident on unrelated sentences. Add 8-10 varied off-topic examples."); }
+    if (kn_act_index(d, "fallback") < 0) { kn_lint_add(out, 0, "no 'fallback' act: the reply to an unrecognized sentence will be \"Sorry, I did not understand.\""); }
+    // entity values that two entity types share
+    for (a in 0..d->gaz->map->cap) {
+        if (d->gaz->map->keys[a] == 0) { continue; }
+        var id = d->gaz->map->vals[a]; var first = -1;
+        while (id >= 0) {
+            let kd = d->gaz->kind->p[id];
+            if (first < 0) { first = kd; } else if (kd != first) { kn_lint_add(out, 1, sprintf("the word \"%s\" is a value of two entity types: it will always be ambiguous", d->gaz->map->keys[a] as *u8)); break; }
+            id = d->gaz->nxt->p[id];
+        }
+    }
+    // acts: templates that mention slots that do not exist, and say: pairs whose values do not occur in their sentence
+    let known_out = kn_vec_new();
+    for (fi in 0..d->funcs->len) { let f = kn_dom_func(d, fi); for (q in 0..f->outs->len) { kn_vec_push(known_out, f->outs->p[q]); } }
+    for (ai in 0..d->acts->len) {
+        let a = kn_dom_act(d, ai);
+        if (a->tpl->len == 0 && a->says->len == 0) { kn_lint_add(out, 1, sprintf("act '%s' has no template and no say: pairs", a->name)); }
+        for (t in 0..a->tpl->len) {
+            let names = kn_vec_new(); kn_template_names(kn_vec_str(a->tpl, t), names);
+            for (k in 0..names->len) {
+                let nm = kn_vec_str(names, k);
+                if (kn_slot_index(d, nm) < 0 && !kn_is_builtin_name(nm) && kn_vec_find(known_out, nm) < 0) { kn_lint_add(out, 1, sprintf("act '%s': the template uses {%s}, which is neither a slot nor declared in a function's 'returns:'", a->name, nm)); }
+            }
+            kn_vec_free_deep(names);
+        }
+        for (s in 0..a->says->len) {
+            let say = a->says->p[s] as *KnSay; var mask = 0;
+            let saved = kn_cur_lang; if (say->lang >= 0) { kn_set_lang(say->lang); }            // values are said in the language of the sentence, as the trainer does
+            let toks = kn_delex(d, say, &mask); kn_vec_free_deep(toks); kn_set_lang(saved);
+            for (k in 0..say->names->len) { if ((mask >> k) & 1 == 0) { kn_lint_add(out, 1, sprintf("act '%s': in \"%s\" the value of %s (%s) does not occur, so the learned generator cannot use that pair for it", a->name, say->text, kn_vec_str(say->names, k), kn_vec_str(say->vals, k))); } }
+        }
+    }
+    for (fi in 0..d->funcs->len) {
+        let f = kn_dom_func(d, fi);
+        if (f->says != null && kn_act_index(d, f->says) < 0) { kn_lint_add(out, 2, sprintf("function '%s' says act '%s', which does not exist", f->name, f->says)); }
+        for (a in 0..f->argslot->len) {
+            if (annotated[f->argslot->p[a]] == 0 && f->argreq->p[a] == 1) { kn_lint_add(out, 1, sprintf("function '%s': the required argument '%s' reads slot '%s', which no example annotates: the user will always be asked for it", f->name, kn_vec_str(f->argname, a), kn_dom_slot(d, f->argslot->p[a])->name)); }
+        }
+    }
+    for (ri in 0..d->rags->len) {
+        let r = kn_dom_rag(d, ri);
+        if (r->says != null && kn_act_index(d, r->says) < 0) { kn_lint_add(out, 2, sprintf("rag block for '%s' says act '%s', which does not exist", kn_dom_intent(d, r->intent)->name, r->says)); }
+        if (r->top < 1 || r->top > 20) { kn_lint_add(out, 1, sprintf("rag block for '%s': top: %d is out of the useful range 1..20", kn_dom_intent(d, r->intent)->name, r->top)); }
+    }
+    kn_lint_langs(d, out);
+    if (d->threshold < 0.1 || d->threshold > 0.9) { kn_lint_add(out, 1, sprintf("threshold: %g is unusual (0.3 .. 0.6 is typical)", d->threshold)); }
+    return out;
+}

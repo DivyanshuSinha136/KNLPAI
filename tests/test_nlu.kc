@@ -1,0 +1,48 @@
+// intent, slots, normalization, back-off, multi slots, save/load
+import "common.kc";
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    let d = t_domain("travel.knl"); if (d == null) { return 1; }
+    let ai = kn_ai_train(d, kn_train_opts());
+    t_check("trained", ai != null);
+    var f = kn_ai_parse(ai, "can you reserve a seat to Goa from Pune on monday");
+    t_streq("intent", f->name, "book_flight"); t_streq("to", kn_frame_get(f, "to"), "Goa"); t_streq("from", kn_frame_get(f, "from"), "Pune"); t_streq("date", kn_frame_get(f, "date"), "2026-12-14");
+    t_check("nothing missing", f->missing->len == 0);
+    f = kn_ai_parse(ai, "book 3 tickets from bengaluru to new york on march 3rd in business class");
+    t_streq("synonym -> canonical", kn_frame_get(f, "from"), "Bangalore"); t_streq("multi-word value", kn_frame_get(f, "to"), "New York");
+    t_streq("number", kn_frame_get(f, "passengers"), "3"); t_streq("cabin", kn_frame_get(f, "cabin"), "business"); t_streq("date", kn_frame_get(f, "date"), "2027-03-03");
+    f = kn_ai_parse(ai, "i want to fly from london to dilli tomorrow at 7 pm for under 400 dollars");
+    t_streq("roles: from", kn_frame_get(f, "from"), "London"); t_streq("roles: to", kn_frame_get(f, "to"), "Delhi");
+    t_streq("time", kn_frame_get(f, "time"), "19:00"); t_streq("money", kn_frame_get(f, "budget"), "400 USD");
+    f = kn_ai_parse(ai, "book a flight to Paris");
+    t_streq("partial: to", kn_frame_get(f, "to"), "Paris"); t_check("missing from and date", f->missing->len == 2);
+    f = kn_ai_parse(ai, "what is the status of flight AI777");
+    t_streq("check_status", f->name, "check_status"); t_streq("free-text slot", kn_frame_get(f, "flight_no"), "AI777");
+    f = kn_ai_parse(ai, "good morning");
+    t_streq("greet", f->name, "greet"); t_check("no slots", f->slots->len == 0);
+    f = kn_ai_parse(ai, "what is the weather in london");
+    t_check("out of scope is not a booking", !kn_eq(f->name, "book_flight") && !kn_eq(f->name, "check_status"));
+    let json = kn_frame_json(d, kn_ai_parse(ai, "fly to Goa"));
+    t_check("json shape", kn_starts(json, "{\"text\":\"fly to Goa\",\"intent\":") && kn_contains(json, "\"slots\":{"));
+    // a saved model gives the same answers
+    t_check("save", kn_ai_save(ai, "/tmp/knlpai_test.knm"));
+    let ai2 = kn_ai_load("/tmp/knlpai_test.knm"); t_check("load", ai2 != null);
+    let a = kn_frame_json(d, kn_ai_parse(ai, "book 2 seats from delhi to goa next friday at 6 pm"));
+    let b = kn_frame_json(ai2->dom, kn_ai_parse(ai2, "book 2 seats from delhi to goa next friday at 6 pm"));
+    t_streq("reloaded model parses identically", a, b);
+    t_check("a damaged file is refused", kn_write_file("/tmp/knlpai_bad.knm", "KNLPAI02garbage", 15) && kn_ai_load("/tmp/knlpai_bad.knm") == null);
+    // a second domain with a multi slot
+    let pd = t_domain("pizza.knl"); let pa = kn_ai_train(pd, kn_train_opts());
+    let pf = kn_ai_parse(pa, "i want a large pizza with mushrooms and olives and a lemonade");
+    t_streq("pizza intent", pf->name, "order_pizza"); t_streq("size", kn_frame_get(pf, "size"), "large");
+    let tops = kn_frame_all(pf, "toppings"); t_check("two toppings", tops->len == 2);
+    t_streq("pizza drink", kn_frame_get(pf, "drink"), "lemonade");
+    // a multi slot collects values over a dialogue and says them as a list
+    let pdl = kn_dialog_new(pa);
+    kn_dialog_say(pdl, "i want a pizza"); kn_dialog_say(pdl, "large");
+    t_check("multi slot said as a list", kn_contains(kn_dialog_say(pdl, "pepperoni and olives please"), "pepperoni and olives"));
+    // bad domain text is reported with its line
+    t_check("domain error", kn_domain_parse("domain x\nslot a: nosuchtype\n") == null && kn_contains(kn_error(), "line 2"));
+    return t_done();
+}

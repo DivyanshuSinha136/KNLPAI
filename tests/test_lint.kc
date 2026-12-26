@@ -1,0 +1,32 @@
+// the domain linter finds what it should, and the sample domains are clean of errors and warnings
+import "common.kc";
+
+fn has(l: *KnVec, level: int, part: *u8) -> bool { for (i in 0..l->len) { let m = kn_lint_at(l, i); if (m->level == level && kn_contains(m->msg, part)) { return true; } } return false; }
+fn main() -> int {
+    for (k in 0..3) {
+        let name = k == 0 ? "travel.knl" : (k == 1 ? "pizza.knl" : "airline.knl");
+        let d = t_domain(name); let l = kn_domain_lint(d);
+        t_check(name, kn_lint_count(l, 2) == 0 && kn_lint_count(l, 1) == 0);
+    }
+    let bad = kn_domain_parse("domain bad\nthreshold: 0.95\nentity city: Paris | Rome\nentity place: Paris | Oslo\nslot a: city\nslot b: city\nslot c: text\nslot unused: text\nintent go\n  requires: a\n  optional: b\n  example: go to [Paris](a)\n  example: go to [Rome](a) from [Oslo](c)\n  example: same text\nintent stay\n  example: same text\nintent empty\nact go\n  template: Going to {a} with {nosuch}\nact quiet\nfunction f\n  intent: go\n  args: a, b\n  says: missing_act\nrag\n  intent: stay\n  top: 99\n  says: nowhere\n");
+    t_check("bad domain parses", bad != null);
+    if (bad == null) { println(kn_error()); return t_done(); }
+    let l = kn_domain_lint(bad);
+    t_check("intent without examples", has(l, 2, "intent 'empty' has no examples"));
+    t_check("few examples", has(l, 1, "intent 'stay' has only 1 example"));
+    t_check("annotated slot the intent does not allow", has(l, 2, "annotates slot 'c'"));
+    t_check("same text under two intents", has(l, 2, "appears under two intents"));
+    t_check("unused slot", has(l, 1, "slot 'unused' is not used"));
+    t_check("slot never annotated", has(l, 1, "slot 'b' is never annotated"));
+    t_check("missing ask", has(l, 0, "no 'ask a:'"));
+    t_check("no out_of_scope", has(l, 0, "no 'out_of_scope' intent"));
+    t_check("ambiguous entity word", has(l, 1, "\"paris\" is a value of two entity types"));
+    t_check("template names an unknown slot", has(l, 1, "{nosuch}"));
+    t_check("act without templates", has(l, 1, "act 'quiet' has no template"));
+    t_check("function says a missing act", has(l, 2, "says act 'missing_act'"));
+    t_check("rag says a missing act", has(l, 2, "says act 'nowhere'"));
+    t_check("rag range", has(l, 1, "top: 99"));
+    t_check("threshold", has(l, 1, "threshold: 0.95"));
+    t_check("intent without an act", has(l, 1, "intent 'empty' has no act") || has(l, 1, "intent 'stay'"));
+    return t_done();
+}

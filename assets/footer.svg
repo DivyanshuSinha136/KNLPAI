@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="130" viewBox="0 0 1200 130" role="img" aria-label="KNLPAI. MIT License. Copyright Divyanshu Sinha">
+<title>KNLPAI · MIT License · Copyright © 2026 Divyanshu Sinha</title>
+<defs><clipPath id="c"><rect width="1200" height="130" rx="14"/></clipPath></defs>
+<style>.s{font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif}.w{animation:w 9s linear infinite}.v{animation:w 14s linear infinite reverse}@keyframes w{from{transform:translateX(0)}to{transform:translateX(-600px)}}@media (prefers-reduced-motion:reduce){*{animation:none!important}}</style>
+<g clip-path="url(#c)"><rect width="1200" height="130" fill="#0b1020"/>
+<g transform="translate(0,-8)"><path class="v" d="M0 40 Q150 70 300 40 T600 40 T900 40 T1200 40 T1500 40 T1800 40 V150 H0 Z" fill="#a78bfa" fill-opacity=".18"/></g>
+<path class="w" d="M0 40 Q150 10 300 40 T600 40 T900 40 T1200 40 T1500 40 T1800 40 V130 H0 Z" fill="#38bdf8" fill-opacity=".14"/></g>
+<text x="600" y="84" text-anchor="middle" class="s" font-size="22" font-weight="700" fill="#f8fafc">KNLPAI</text>
+<text x="600" y="110" text-anchor="middle" class="s" font-size="14" fill="#cbd5e1">MIT License · Copyright © 2026 Divyanshu Sinha</text>
+</svg>

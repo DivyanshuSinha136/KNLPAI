@@ -1,0 +1,78 @@
+// evalx.kc -- measuring and calibrating: per-intent precision / recall, expected calibration error and temperature scaling of the intent
+// probabilities, and evaluation / threshold tuning of retrieval against a list of questions with their expected documents.
+// Author: Divyanshu Sinha (MIT License)
+import "ai.kc";
+
+/// the probabilities of held-out example i as scaled by temperature T
+fn kn_eval_probs(r: *KnEval, i: int, temp: float, out: *float) {
+    let p = r->probs->p[i] as *float;
+    for (k in 0..r->ni) { out[k] = p[k]; }
+    kn_temper(out, r->ni, temp);
+}
+/// expected calibration error with 10 equal-width confidence bins (0 = confidence equals accuracy everywhere), and the mean negative log-likelihood
+fn kn_eval_calibration(r: *KnEval, temp: float, ece: *float, nll: *float) {
+    var cnt: int[10]; var conf: float[10]; var acc: float[10];
+    for (b in 0..10) { cnt[b] = 0; conf[b] = 0.0; acc[b] = 0.0; }
+    let q = kn_alloc(r->ni * 8 + 8) as *float; var tot = 0.0;
+    for (i in 0..r->n) {
+        kn_eval_probs(r, i, temp, q);
+        var best = 0; for (k in 1..r->ni) { if (q[k] > q[best]) { best = k; } }
+        let g = r->gold->p[i]; var b = (q[best] * 10.0) as int; if (b > 9) { b = 9; }
+        cnt[b]++; conf[b] += q[best]; if (best == g) { acc[b] += 1.0; }
+        tot = tot - log(q[g] + 0.000000001);
+    }
+    var e = 0.0;
+    for (b in 0..10) { if (cnt[b] > 0) { let c = cnt[b] as float; var d = conf[b] / c - acc[b] / c; if (d < 0.0) { d = -d; } e += c / r->n as float * d; } }
+    kn_free(q as *u8); *ece = e; *nll = r->n > 0 ? tot / r->n as float : 0.0;
+}
+/// the temperature (0.4 .. 4) that minimizes the negative log-likelihood of the held-out examples; 1.0 when there are fewer than 10
+fn kn_fit_temperature(r: *KnEval) -> float {
+    if (r->n < 10) { return 1.0; }
+    var best = 1.0; var bn = 1000000.0; var t = 0.4; var e = 0.0; var n = 0.0;
+    while (t < 4.001) { kn_eval_calibration(r, t, &e, &n); if (n < bn) { bn = n; best = t; } t = t + 0.05; }
+    return best;
+}
+fn kn_ai_set_temperature(ai: *KnAi, temp: float) { ai->nlu->temp = temp; }
+/// cross-validate the domain, fit the temperature on the held-out examples and set it on `ai` (which should be trained on the same domain)
+fn kn_ai_calibrate(ai: *KnAi, folds: int, o: *KnTrainOpts) -> float {
+    let r = kn_eval(ai->dom, folds, o); let t = kn_fit_temperature(r); ai->nlu->temp = t; return t;
+}
+
+// ---------------------------------------------------------------- retrieval
+/// questions[i] -> titles[i] (the title of the document that should answer it; "" or "-" when nothing in the knowledge base does)
+struct KnKbEval { n: int, answerable: int, top1: int, top3: int, mrr: float, answered_ok: int, answered_wrong: int, refused_ok: int, refused_missed: int }
+fn kn_kb_eval(kb: *KnKb, questions: *KnVec, titles: *KnVec, min_score: float, min_cov: float) -> *KnKbEval {
+    let r = kn_alloc(sizeof(KnKbEval)) as *KnKbEval; kn_kb_ready(kb);
+    for (i in 0..questions->len) {
+        let want = kn_vec_str(titles, i); let none = strlen(want) == 0 || kn_eq(want, "-");
+        r->n++;
+        if (!none) {
+            r->answerable++;
+            let hits = kn_kb_search(kb, kn_vec_str(questions, i), null, null, 3);
+            for (h in 0..hits->len) { if (kn_eq(kn_kb_doc(kb, kn_kb_chunk(kb, kn_hit(hits, h)->chunk)->doc)->title, want)) { if (h == 0) { r->top1++; } r->top3++; r->mrr += 1.0 / (h + 1) as float; break; } }
+            kn_hits_free(hits);
+        }
+        let a = kn_kb_answer(kb, kn_vec_str(questions, i), null, null, 3, min_score, min_cov, 2);
+        if (a->found != 0) { if (!none && kn_eq(a->title, want)) { r->answered_ok++; } else { r->answered_wrong++; } }
+        else { if (none) { r->refused_ok++; } else { r->refused_missed++; } }
+        kn_answer_free(a);
+    }
+    return r;
+}
+/// the correct share of all decisions (answered right, or refused when nothing answers)
+fn kn_kb_eval_score(r: *KnKbEval) -> float { return r->n > 0 ? (r->answered_ok + r->refused_ok) as float / r->n as float : 0.0; }
+/// grid search of min_score (0.10 .. 0.60) and min_coverage (0.10 .. 0.80); wrong answers and missed refusals count as errors, a refusal of an answerable question too.
+/// Ties go to the stricter pair.  Returns the best score of the decisions.
+fn kn_kb_tune(kb: *KnKb, questions: *KnVec, titles: *KnVec, best_score: *float, best_cov: *float) -> float {
+    var best = -1.0; var s = 0.10;
+    while (s < 0.601) {
+        var c = 0.10;
+        while (c < 0.801) {
+            let r = kn_kb_eval(kb, questions, titles, s, c); let v = kn_kb_eval_score(r);
+            if (v >= best) { best = v; *best_score = s; *best_cov = c; }
+            kn_free(r as *u8); c = c + 0.05;
+        }
+        s = s + 0.05;
+    }
+    return best;
+}

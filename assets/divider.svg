@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="16" viewBox="0 0 1200 16" preserveAspectRatio="none" aria-hidden="true">
+<defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" x2="1200"><stop offset="0" stop-color="#38bdf8" stop-opacity="0"/><stop offset=".3" stop-color="#38bdf8"/><stop offset=".5" stop-color="#8b5cf6"/><stop offset=".7" stop-color="#10b981"/><stop offset="1" stop-color="#10b981" stop-opacity="0"/></linearGradient></defs>
+<style>.d{animation:d 6s ease-in-out infinite alternate}@keyframes d{from{transform:translateX(120px)}to{transform:translateX(1080px)}}@media (prefers-reduced-motion:reduce){*{animation:none!important}}</style>
+<rect x="0" y="7" width="1200" height="2" fill="url(#g)"/><circle class="d" cx="0" cy="8" r="5" fill="#8b5cf6"/>
+</svg>

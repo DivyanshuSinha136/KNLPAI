@@ -1,0 +1,238 @@
+// lex.kc -- lexicons: for every language a table from (folded) words to language-neutral concepts.  The entity scanners (ent.kc) read the
+// concepts, so "tomorrow", "mañana", "morgen", "कल", "明天", "غدا" and "завтра" are all REL +1 and one set of patterns serves all languages.
+//
+// Source format (one line each; # starts a comment; words are written naturally and folded when loaded):
+//     word, word, word = KIND value             one concept for several spellings
+//     @KIND start [step]: g1 | g2 | g3 ...      the groups get start, start+step, ... (a group is a comma list of spellings)
+// Author: Divyanshu Sinha (MIT License)
+import "uni.kc";
+import "lex_en.kc";
+import "lex_es.kc";
+import "lex_de.kc";
+import "lex_ru.kc";
+import "lex_hi.kc";
+import "lex_zh.kc";
+import "lex_ja.kc";
+import "lex_ar.kc";
+
+// concept kinds
+const C_NUM = 1;        // a complete number word 0..99
+const C_TENS = 2;       // 20 30 .. 90: may be followed by a unit
+const C_HUNDS = 3;      // 100 200 .. 900 as one word (Spanish doscientos, Russian двести)
+const C_SCALE = 4;      // hundred, thousand, lakh, million, crore, billion (十 百 千 万 億 in CJK)
+const C_DOZEN = 5;
+const C_AND = 6;        // the joiner of number words (and, y, und, و)
+const C_ART = 7;        // a / an / un / ein
+const C_MONTH = 8;      // 1..12
+const C_WDAY = 9;       // 0 Monday .. 6 Sunday
+const C_WDAYW = 10;     // a short, ambiguous weekday name (sat, sun, mon, wed): counts only after a preposition or modifier
+const C_REL = 11;       // day offset: today 0, tomorrow 1, yesterday -1, ...
+const C_UNIT = 12;      // a unit of time, value = seconds
+const C_MOD = 13;       // next 1, this 0, last -1
+const C_MODUNIT = 14;   // modifier and unit in one word (下周, 来月, nächste Woche is two words): value = (mod + 1) * 100000000 + seconds
+const C_AM = 15;
+const C_PM = 16;
+const C_PART = 17;      // part of the day: 1 morning (am), 2 afternoon/evening/night (pm)
+const C_HALF = 18;
+const C_QUARTER = 19;
+const C_PAST = 20;      // "past", "after" in a time: half past six
+const C_TO = 21;        // "to", "before" in a time: quarter to six
+const C_NOON = 22;
+const C_MIDNIGHT = 23;
+const C_OCLOCK = 24;    // a word that marks an hour: o'clock, 点, 時, बजे, Uhr, час
+const C_MINMARK = 25;   // a word that marks minutes: 分, मिनट
+const C_OF = 26;        // of, de, von
+const C_THE = 27;       // the, el, la, der
+const C_FILLER = 28;    // a word that can be skipped inside a phrase: 个 (classifier), que
+const C_FUTPRE = 29;    // in 3 days (before the amount)
+const C_PASTPRE = 30;   // hace 3 días, vor 3 Tagen
+const C_FUTPOST = 31;   // 3 days later, 3 दिन बाद, 三天后
+const C_PASTPOST = 32;  // 3 days ago, 3 дня назад
+const C_DAYAFTER = 33;  // "after" in "day after tomorrow", pasado (mañana)
+const C_DAYBEFORE = 34; // "before" in "day before yesterday"
+const C_CUR = 35;       // currency: 1 USD 2 EUR 3 GBP 4 INR 5 JPY 6 CNY 7 RUB 8 SAR 9 AED
+const C_PCT = 36;       // percent after the amount
+const C_PCTPRE = 37;    // 百分之: percent before the amount
+const C_ORD = 38;       // an ordinal word, value 1..
+const C_ORDSUF = 39;    // st nd rd th
+const C_DAYMARK = 40;   // 日 号 : the day of a month
+const C_MONMARK = 41;   // 月
+const C_YEARMARK = 42;  // 年
+const C_HOURORD = 43;   // an ordinal that names an hour (Arabic الخامسة, Russian шестого), value 1..12
+const C_HALFPRE = 44;   // "halb sechs", "половина шестого": half before the next hour (h-1:30)
+const C_QTRTO = 45;     // पौने: h-1:45
+const C_QTRPAST = 46;   // सवा: h:15
+const C_HALFPAST = 47;  // साढ़े: h:30
+const C_HHMM = 48;      // a word that is a time of day in itself with a bell: डेढ़ (1:30), ढाई (2:30); value h*100+m
+const C_DURFIX = 49;    // a duration in one word: полчаса (value in seconds)
+const C_NUMUNIT = 50;   // a number and a unit in one word: يومين (2 days); value = count * 100000000 + seconds
+const C_AT = 51;        // at / um / a / в / الساعة: introduces a time
+const C_ON = 52;        // on / by / el: introduces a day
+const C_NOW = 53;       // now
+const C_FROM = 54;      // from
+const C_WEEKOF = 55;    // a word for "week" that works as a calendar week for "next week" (kept for patterns)
+const C_DEC = 56;       // a decimal separator word (not used yet)
+
+var kn_lex_maps: *KnVec;
+var kn_lex_masks: *KnVec;
+var kn_lex_maxcp: *KnVec;
+var kn_lex_ready: int;
+
+fn kn_con_pack(kind: int, val: int) -> int { return (kind << 40) | ((val + 0x100000) & 0xFFFFFFFFFF); }
+fn kn_con_kind(p: int) -> int { return (p >> 40) & 0xFF; }
+fn kn_con_val(p: int) -> int { return (p & 0xFFFFFFFFFF) - 0x100000; }
+
+fn kn_kind_by_label(s: *u8) -> int {
+    var names: int = 0;
+    if (kn_eq(s, "NUM")) { return C_NUM; } if (kn_eq(s, "TENS")) { return C_TENS; } if (kn_eq(s, "HUNDS")) { return C_HUNDS; } if (kn_eq(s, "SCALE")) { return C_SCALE; }
+    if (kn_eq(s, "DOZEN")) { return C_DOZEN; } if (kn_eq(s, "AND")) { return C_AND; } if (kn_eq(s, "ART")) { return C_ART; } if (kn_eq(s, "MONTH")) { return C_MONTH; }
+    if (kn_eq(s, "WDAY")) { return C_WDAY; } if (kn_eq(s, "WDAYW")) { return C_WDAYW; } if (kn_eq(s, "REL")) { return C_REL; } if (kn_eq(s, "UNIT")) { return C_UNIT; }
+    if (kn_eq(s, "MOD")) { return C_MOD; } if (kn_eq(s, "MODUNIT")) { return C_MODUNIT; } if (kn_eq(s, "AM")) { return C_AM; } if (kn_eq(s, "PM")) { return C_PM; }
+    if (kn_eq(s, "PART")) { return C_PART; } if (kn_eq(s, "HALF")) { return C_HALF; } if (kn_eq(s, "QUARTER")) { return C_QUARTER; } if (kn_eq(s, "PAST")) { return C_PAST; }
+    if (kn_eq(s, "TO")) { return C_TO; } if (kn_eq(s, "NOON")) { return C_NOON; } if (kn_eq(s, "MIDNIGHT")) { return C_MIDNIGHT; } if (kn_eq(s, "OCLOCK")) { return C_OCLOCK; }
+    if (kn_eq(s, "MINMARK")) { return C_MINMARK; } if (kn_eq(s, "OF")) { return C_OF; } if (kn_eq(s, "THE")) { return C_THE; } if (kn_eq(s, "FILLER")) { return C_FILLER; }
+    if (kn_eq(s, "FUTPRE")) { return C_FUTPRE; } if (kn_eq(s, "PASTPRE")) { return C_PASTPRE; } if (kn_eq(s, "FUTPOST")) { return C_FUTPOST; } if (kn_eq(s, "PASTPOST")) { return C_PASTPOST; }
+    if (kn_eq(s, "DAYAFTER")) { return C_DAYAFTER; } if (kn_eq(s, "DAYBEFORE")) { return C_DAYBEFORE; } if (kn_eq(s, "CUR")) { return C_CUR; } if (kn_eq(s, "PCT")) { return C_PCT; }
+    if (kn_eq(s, "PCTPRE")) { return C_PCTPRE; } if (kn_eq(s, "ORD")) { return C_ORD; } if (kn_eq(s, "ORDSUF")) { return C_ORDSUF; } if (kn_eq(s, "DAYMARK")) { return C_DAYMARK; }
+    if (kn_eq(s, "MONMARK")) { return C_MONMARK; } if (kn_eq(s, "YEARMARK")) { return C_YEARMARK; } if (kn_eq(s, "HOURORD")) { return C_HOURORD; } if (kn_eq(s, "HALFPRE")) { return C_HALFPRE; }
+    if (kn_eq(s, "QTRTO")) { return C_QTRTO; } if (kn_eq(s, "QTRPAST")) { return C_QTRPAST; } if (kn_eq(s, "HALFPAST")) { return C_HALFPAST; } if (kn_eq(s, "HHMM")) { return C_HHMM; }
+    if (kn_eq(s, "DURFIX")) { return C_DURFIX; } if (kn_eq(s, "NUMUNIT")) { return C_NUMUNIT; } if (kn_eq(s, "AT")) { return C_AT; } if (kn_eq(s, "ON")) { return C_ON; }
+    if (kn_eq(s, "NOW")) { return C_NOW; } if (kn_eq(s, "FROM")) { return C_FROM; }
+    return 0;
+}
+
+fn kn_lex_add(lang: int, surface: *u8, kind: int, val: int) {
+    let key = kn_fold(surface); let tk = kn_trim(key); kn_free(key);
+    if (strlen(tk) == 0) { kn_free(tk); return; }
+    let m = kn_lex_maps->p[lang] as *KnMap; let mk = kn_lex_masks->p[lang] as *KnMap;
+    let bit = 1 << kind; let mask = kn_map_get(mk, tk, 0);
+    if (mask == 0) { kn_map_put(m, tk, kn_con_pack(kind, val)); kn_map_put(mk, tk, bit); }          // the first concept of a word is its primary one
+    else if ((mask & bit) == 0) {                                                                    // a further concept: stored under word + SOH + kind
+        kn_map_put(mk, tk, mask | bit);
+        let ks = itoa(kind); let alt = kn_wrap(tk, "\x01", ks); kn_map_put(m, alt, kn_con_pack(kind, val)); kn_free(alt); free(ks);
+    }
+    let cps = kn_utf8_count(tk); if (cps > kn_lex_maxcp->p[lang]) { kn_lex_maxcp->p[lang] = cps; }
+    kn_free(tk);
+}
+/// load a lexicon source text for a language (see the format above)
+fn kn_lex_load(lang: int, src: *u8) {
+    let lines = kn_split(src, '\n', true);
+    for (li in 0..lines->len) {
+        let line = kn_vec_str(lines, li);
+        if (line[0] == '#') { continue; }
+        if (line[0] == '@') {
+            let colon = kn_index(line, ':'); if (colon < 0) { continue; }
+            let head = kn_split(kn_dupn(line + 1, colon - 1), ' ', true);
+            if (head->len < 2) { continue; }
+            let kind = kn_kind_by_label(kn_vec_str(head, 0)); var val = atoi(kn_vec_str(head, 1)); let step = head->len >= 3 ? atoi(kn_vec_str(head, 2)) : 1;
+            if (kind == 0) { continue; }
+            let groups = kn_split(line + colon + 1, '|', true);
+            for (g in 0..groups->len) {
+                let words = kn_split(kn_vec_str(groups, g), ',', true);
+                for (w in 0..words->len) { kn_lex_add(lang, kn_vec_str(words, w), kind, val); }
+                val = val + step;
+            }
+            continue;
+        }
+        let eq = kn_index(line, '=');
+        if (eq < 0) { continue; }
+        let rhs = kn_split(line + eq + 1, ' ', true);
+        if (rhs->len < 1) { continue; }
+        let kind = kn_kind_by_label(kn_vec_str(rhs, 0)); let val = rhs->len >= 2 ? atoi(kn_vec_str(rhs, 1)) : 0;
+        if (kind == 0) { continue; }
+        let words = kn_split(kn_dupn(line, eq), ',', true);
+        for (w in 0..words->len) { kn_lex_add(lang, kn_vec_str(words, w), kind, val); }
+    }
+}
+/// the lexicon source of a language ("" when there is none yet); the sources are in lex_xx.kc
+fn kn_lex_source(lang: int) -> *u8 {
+    switch (lang) { case 0: return KN_LEX_EN; case 1: return KN_LEX_ES; case 2: return KN_LEX_DE; case 7: return KN_LEX_RU; case 3: return KN_LEX_HI; case 4: return KN_LEX_ZH; case 5: return KN_LEX_JA; case 6: return KN_LEX_AR; }
+    return "";
+}
+fn kn_lex_init() {
+    if (kn_lex_ready != 0) { return; }
+    kn_lex_ready = 1;
+    kn_lex_maps = kn_vec_new(); kn_lex_masks = kn_vec_new(); kn_lex_maxcp = kn_vec_new();
+    for (l in 0..KL_COUNT) { kn_vec_push(kn_lex_maps, kn_map_new() as int); kn_vec_push(kn_lex_masks, kn_map_new() as int); kn_vec_push(kn_lex_maxcp, 1); }
+    for (l in 0..KL_COUNT) { kn_lex_load(l, kn_lex_source(l)); }
+}
+fn kn_lex_primary(lang: int, w: *u8) -> int { kn_lex_init(); return kn_map_get(kn_lex_maps->p[lang] as *KnMap, w, 0); }
+fn kn_lex_mask(lang: int, w: *u8) -> int { kn_lex_init(); return kn_map_get(kn_lex_masks->p[lang] as *KnMap, w, 0); }
+/// the concept of the given kind that a word has in a language (0 when it has none)
+fn kn_lex_find(lang: int, w: *u8, kind: int) -> int {
+    let p = kn_lex_primary(lang, w);
+    if (p == 0) { return 0; }
+    if (kn_con_kind(p) == kind) { return p; }
+    if ((kn_lex_mask(lang, w) >> kind) & 1 == 0) { return 0; }
+    let ks = itoa(kind); let alt = kn_wrap(w, "\x01", ks); let r = kn_map_get(kn_lex_maps->p[lang] as *KnMap, alt, 0); kn_free(alt); free(ks);
+    return r;
+}
+/// a compound word: tens-and-units joined by a hyphen (twenty-five, twenty-first) -> a complete number or ordinal; 0 when it is not one
+fn kn_lex_compound(lang: int, w: *u8) -> int {
+    let h = kn_index(w, '-'); if (h <= 0) { return 0; }
+    let a = kn_dupn(w, h); let pa = kn_lex_find(lang, a, C_TENS); kn_free(a);
+    if (pa == 0) { return 0; }
+    let b = w + h + 1;
+    let nb = kn_lex_find(lang, b, C_NUM); if (nb != 0 && kn_con_val(nb) > 0 && kn_con_val(nb) < 10) { return kn_con_pack(C_NUM, kn_con_val(pa) + kn_con_val(nb)); }
+    let ob = kn_lex_find(lang, b, C_ORD); if (ob != 0 && kn_con_val(ob) > 0 && kn_con_val(ob) < 10) { return kn_con_pack(C_ORD, kn_con_val(pa) + kn_con_val(ob)); }
+    return 0;
+}
+/// the length in bytes of the longest lexicon word of at least 2 characters that starts at s[i] (CJK segmentation); 0 when there is none
+fn kn_lex_cjk_longest(lang: int, s: *u8, i: int) -> int {
+    if (lang != KL_ZH && lang != KL_JA) { return 0; }
+    kn_lex_init();
+    let m = kn_lex_maps->p[lang] as *KnMap;
+    var ends: int[10]; var k = 0; var j = i; var cp = 0;
+    while (k < 8 && s[j] != 0) {
+        let l = kn_utf8_next(s, j, &cp); let c = kn_cp_class(cp);
+        if (c != KC_HAN && c != KC_HIRA) { break; }
+        j = j + l; k++; ends[k] = j;
+    }
+    var n = k;
+    while (n >= 2) {
+        let key = kn_foldn(s + i, ends[n] - i);
+        let hit = kn_map_has(m, key); kn_free(key);
+        if (hit) { return ends[n] - i; }
+        n--;
+    }
+    return 0;
+}
+
+/// the language of a text.  The script decides for Devanagari, Arabic, Cyrillic and kana; Latin text is told apart by common words, by the
+/// words each lexicon knows that English does not ("hace", "dos", "einundzwanzig"), and Han-only text by Japanese or Chinese marker words.
+/// kn_detect_evidence is > 0 when something showed the language.
+/// when >= 0 every text is taken to be in this language (the CLI's --lang)
+var kn_force_lang: int = -1;
+fn kn_detect_lang(text: *u8) -> int {
+    if (kn_force_lang >= 0) { kn_detect_evidence = 10; return kn_force_lang; }
+    let base = kn_detect_lang_base(text); let ev = kn_detect_evidence;
+    var c: int[7]; kn_script_counts(text, &c[0]);
+    if (base == KL_ZH && c[5] == 0) {                                   // Han without kana: Chinese or Japanese?
+        var ja = 0; var zh = 0;
+        let jw = kn_split("円 曜 時間 週間 来週 来月 来年 先週 先月 午前 午後 分間 日間 か月 ヶ月 です ます", ' ', true);
+        let zw = kn_split("元 星期 周 礼拜 小时 点 个 这 们 吗 的 了 是 在 我 你 他 没 说 为 后天 钟", ' ', true);
+        for (i in 0..jw->len) { if (kn_contains(text, kn_vec_str(jw, i))) { ja++; } }
+        for (i in 0..zw->len) { if (kn_contains(text, kn_vec_str(zw, i))) { zh++; } }
+        kn_vec_free_deep(jw); kn_vec_free_deep(zw);
+        if (ja > zh) { return KL_JA; }
+        return KL_ZH;
+    }
+    if (base != KL_EN || c[0] == 0 || c[1] + c[2] + c[3] + c[4] + c[5] > 0) { return base; }
+    // Latin text that looked English: count the words that the Spanish and German lexicons know and the English one does not
+    let f = kn_fold(text); let n = strlen(f); var es = 0; var de = 0; var i = 0;
+    while (i < n) {
+        while (i < n && !kn_isalpha(f[i])) { i++; }
+        var j = i; while (j < n && kn_isalpha(f[j])) { j++; }
+        if (j > i) {
+            let w = kn_dupn(f + i, j - i);
+            if (kn_lex_primary(KL_EN, w) == 0 && kn_strlen_ok(w)) { if (kn_lex_primary(KL_ES, w) != 0) { es++; } if (kn_lex_primary(KL_DE, w) != 0) { de++; } }
+            kn_free(w);
+        }
+        i = j;
+    }
+    kn_free(f);
+    if (es > ev && es >= de) { kn_detect_evidence = es; return KL_ES; }
+    if (de > ev && de > es) { kn_detect_evidence = de; return KL_DE; }
+    return base;
+}
+fn kn_strlen_ok(w: *u8) -> bool { return strlen(w) >= 3; }

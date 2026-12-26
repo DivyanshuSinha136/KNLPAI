@@ -1,0 +1,115 @@
+// json.kc -- a small, strict JSON reader (RFC 8259 values; depth and size limited), used for dialogue state and available to applications.
+// Author: Divyanshu Sinha (MIT License)
+import "util.kc";
+
+const KJ_NULL = 0;
+const KJ_BOOL = 1;
+const KJ_NUM = 2;
+const KJ_STR = 3;
+const KJ_ARR = 4;
+const KJ_OBJ = 5;
+const KJ_MAX_DEPTH = 32;
+
+struct KnJ { t: int, n: float, s: *u8, items: *KnVec, keys: *KnVec }
+struct KnJParse { src: *u8, pos: int, depth: int, bad: int }
+
+fn kn_j_new(t: int) -> *KnJ { let j = kn_alloc(sizeof(KnJ)) as *KnJ; j->t = t; if (t == KJ_ARR || t == KJ_OBJ) { j->items = kn_vec_new(); } if (t == KJ_OBJ) { j->keys = kn_vec_new(); } return j; }
+fn kn_json_free(j: *KnJ) {
+    if (j == null) { return; }
+    if (j->items != null) { for (i in 0..j->items->len) { kn_json_free(j->items->p[i] as *KnJ); } kn_vec_free(j->items); }
+    if (j->keys != null) { kn_vec_free_deep(j->keys); }
+    kn_free(j->s); kn_free(j as *u8);
+}
+fn kn_jp_ws(p: *KnJParse) { while (kn_isspace(p->src[p->pos])) { p->pos++; } }
+fn kn_jp_hex(c: int) -> int { if (c >= '0' && c <= '9') { return c - '0'; } if (c >= 'a' && c <= 'f') { return c - 'a' + 10; } if (c >= 'A' && c <= 'F') { return c - 'A' + 10; } return -1; }
+fn kn_jp_utf8(sb: *KnSb, cp: int) {
+    if (cp < 0x80) { kn_sb_c(sb, cp); }
+    else if (cp < 0x800) { kn_sb_c(sb, 0xC0 | (cp >> 6)); kn_sb_c(sb, 0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { kn_sb_c(sb, 0xE0 | (cp >> 12)); kn_sb_c(sb, 0x80 | ((cp >> 6) & 0x3F)); kn_sb_c(sb, 0x80 | (cp & 0x3F)); }
+    else { kn_sb_c(sb, 0xF0 | (cp >> 18)); kn_sb_c(sb, 0x80 | ((cp >> 12) & 0x3F)); kn_sb_c(sb, 0x80 | ((cp >> 6) & 0x3F)); kn_sb_c(sb, 0x80 | (cp & 0x3F)); }
+}
+fn kn_jp_string(p: *KnJParse) -> *u8 {
+    // p->src[p->pos] is the opening quote
+    p->pos++; let sb = kn_sb_new();
+    loop {
+        let c = p->src[p->pos] as int;
+        if (c == 0) { p->bad = 1; break; }
+        if (c == '"') { p->pos++; return kn_sb_take(sb); }
+        if (c < 32) { p->bad = 1; break; }
+        if (c == '\\') {
+            let e = p->src[p->pos + 1] as int; p->pos = p->pos + 2;
+            if (e == 'n') { kn_sb_c(sb, '\n'); } else if (e == 't') { kn_sb_c(sb, '\t'); } else if (e == 'r') { kn_sb_c(sb, '\r'); } else if (e == 'b') { kn_sb_c(sb, 8); } else if (e == 'f') { kn_sb_c(sb, 12); }
+            else if (e == '"' || e == '\\' || e == '/') { kn_sb_c(sb, e); }
+            else if (e == 'u') {
+                var cp = 0; for (k in 0..4) { let h = kn_jp_hex(p->src[p->pos + k]); if (h < 0) { p->bad = 1; break; } cp = cp * 16 + h; }
+                if (p->bad != 0) { break; }
+                p->pos = p->pos + 4;
+                if (cp >= 0xD800 && cp < 0xDC00 && p->src[p->pos] == '\\' && p->src[p->pos + 1] == 'u') {          // a surrogate pair
+                    var lo = 0; for (k in 0..4) { let h = kn_jp_hex(p->src[p->pos + 2 + k]); if (h < 0) { p->bad = 1; break; } lo = lo * 16 + h; }
+                    if (p->bad != 0) { break; }
+                    if (lo >= 0xDC00 && lo < 0xE000) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); p->pos = p->pos + 6; }
+                }
+                kn_jp_utf8(sb, cp);
+            } else { p->bad = 1; break; }
+            continue;
+        }
+        kn_sb_c(sb, c); p->pos++;
+    }
+    kn_free(sb->p); kn_free(sb as *u8);
+    return null;
+}
+fn kn_jp_value(p: *KnJParse) -> *KnJ {
+    kn_jp_ws(p);
+    let c = p->src[p->pos] as int;
+    if (p->depth >= KJ_MAX_DEPTH) { p->bad = 1; return null; }
+    if (c == '"') { let s = kn_jp_string(p); if (s == null) { return null; } let j = kn_j_new(KJ_STR); j->s = s; return j; }
+    if (c == '{' || c == '[') {
+        let obj = c == '{'; let j = kn_j_new(obj ? KJ_OBJ : KJ_ARR); p->pos++; p->depth++;
+        kn_jp_ws(p);
+        if (p->src[p->pos] == (obj ? '}' : ']')) { p->pos++; p->depth--; return j; }
+        loop {
+            kn_jp_ws(p);
+            if (obj) {
+                if (p->src[p->pos] != '"') { p->bad = 1; break; }
+                let k = kn_jp_string(p); if (k == null) { break; }
+                kn_vec_push(j->keys, k as int);
+                kn_jp_ws(p); if (p->src[p->pos] != ':') { p->bad = 1; break; } p->pos++;
+            }
+            let v = kn_jp_value(p); if (v == null) { break; }
+            kn_vec_push(j->items, v as int);
+            kn_jp_ws(p);
+            let d = p->src[p->pos] as int;
+            if (d == ',') { p->pos++; continue; }
+            if (d == (obj ? '}' : ']')) { p->pos++; p->depth--; return j; }
+            p->bad = 1; break;
+        }
+        // a failed container: keep the key and value lists the same length before freeing
+        while (j->keys != null && j->keys->len > j->items->len) { kn_free(j->keys->p[j->keys->len - 1] as *u8); j->keys->len--; }
+        kn_json_free(j); p->bad = 1; return null;
+    }
+    if (kn_starts(p->src + p->pos, "true")) { p->pos = p->pos + 4; let j = kn_j_new(KJ_BOOL); j->n = 1.0; return j; }
+    if (kn_starts(p->src + p->pos, "false")) { p->pos = p->pos + 5; return kn_j_new(KJ_BOOL); }
+    if (kn_starts(p->src + p->pos, "null")) { p->pos = p->pos + 4; return kn_j_new(KJ_NULL); }
+    if (c == '-' || kn_isdig(c)) {
+        var e = p->pos; if (p->src[e] == '-') { e++; }
+        if (!kn_isdig(p->src[e])) { p->bad = 1; return null; }
+        while (kn_isdig(p->src[e]) || p->src[e] == '.' || p->src[e] == 'e' || p->src[e] == 'E' || p->src[e] == '+' || p->src[e] == '-') { e++; }
+        let t = kn_dupn(p->src + p->pos, e - p->pos); let j = kn_j_new(KJ_NUM); j->n = atof(t); kn_free(t); p->pos = e; return j;
+    }
+    p->bad = 1; return null;
+}
+/// parse a JSON text (null when it is not valid JSON or is nested deeper than 32 levels).  Free with kn_json_free.
+fn kn_json_parse(src: *u8) -> *KnJ {
+    let p = kn_alloc(sizeof(KnJParse)) as *KnJParse; p->src = src;
+    let j = kn_jp_value(p);
+    if (j != null) { kn_jp_ws(p); if (p->src[p->pos] != 0) { kn_json_free(j); j = null; } }
+    kn_free(p as *u8);
+    return j;
+}
+/// the member `key` of an object (null when absent or not an object)
+fn kn_j_get(j: *KnJ, key: *u8) -> *KnJ {
+    if (j == null || j->t != KJ_OBJ) { return null; }
+    for (i in 0..j->keys->len) { if (kn_eq(kn_vec_str(j->keys, i), key)) { return j->items->p[i] as *KnJ; } }
+    return null;
+}
+fn kn_j_str(j: *KnJ) -> *u8 { if (j == null || j->t != KJ_STR) { return null; } return j->s; }

@@ -1,0 +1,72 @@
+// function mapping and the whole pipeline: slots are arguments, missing arguments are asked for, results and errors reach the reply
+import "common.kc";
+
+var calls: int;
+fn h_book(a: *KnArgs) -> *u8 {
+    calls++;
+    let n = kn_args_int(a, "passengers", 0); let days = kn_args_days(a, "date", 0);
+    kn_args_out(a, "ref", sprintf("KN%d", 1000 + (days % 5000)));
+    kn_args_out(a, "fare", kn_say_money(sprintf("%d INR", 4500 * n)));
+    return kn_args_keep(a, sprintf("%d seats, %s", n, kn_args_get(a, "cabin")));
+}
+fn h_status(a: *KnArgs) -> *u8 { return kn_dup(kn_eqi(kn_args_get(a, "flight_no"), "AI202") ? "on time" : "scheduled"); }
+fn h_cancel(a: *KnArgs) -> *u8 {
+    if (!kn_eqi(kn_args_get(a, "flight_no"), "AI202")) { kn_set_error(kn_args_keep(a, sprintf("there is no booking on %s", kn_args_get(a, "flight_no")))); return null; }
+    return kn_dup("your booking is cancelled");
+}
+fn h_money(a: *KnArgs) -> *u8 { var code: *u8 = ""; let amt = kn_args_float(a, "budget", 0.0); kn_args_money(a, "budget", &code); return kn_args_keep(a, sprintf("%g %s %d %d %d", amt, code, kn_args_seconds(a, "date", 7), kn_args_minutes(a, "time", -1), kn_args_list(a, "cabin")->len)); }
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    let d = t_domain("airline.knl"); if (d == null) { return 1; }
+    t_check("function blocks parsed", d->funcs->len == 3 && d->rags->len == 1);
+    t_check("args: default and requirement", kn_dom_func(d, kn_func_index(d, "book_flight"))->argreq->p[3] == 0 && kn_dom_func(d, kn_func_index(d, "book_flight"))->argreq->p[0] == 1);
+    t_check("a function needs an intent", kn_domain_parse("domain x\nslot a: text\nintent i\n  example: hi\nfunction f\n  args: a\n") == null);
+    let ai = kn_ai_train(d, kn_train_opts());
+    t_check("register", kn_ai_register(ai, "book_flight", &h_book as int) && kn_ai_register(ai, "check_status", &h_status as int) && kn_ai_register(ai, "cancel_booking", &h_cancel as int));
+    t_check("register rejects a name the domain lacks", !kn_ai_register(ai, "nope", &h_status as int));
+    kn_ai_load_kb(ai, "data/airline_policy.kb"); if (ai->kb == null || ai->kb->docs->len == 0) { kn_ai_load_kb(ai, "../data/airline_policy.kb"); }
+    // tool-call JSON: arguments follow the function's args, typed, with defaults
+    let f = kn_ai_parse(ai, "book 3 tickets from delhi to goa tomorrow in business class");
+    let j = kn_call_json(d, f);
+    t_check("json names the function", kn_starts(j, "{\"function\":\"book_flight\",\"arguments\":{"));
+    t_check("json: number is a number, date a string", kn_contains(j, "\"passengers\":3") && kn_contains(j, "\"date\":\"2026-12-14\"") && kn_contains(j, "\"from\":\"Delhi\""));
+    t_check("json: nothing missing", kn_contains(j, "\"missing\":[]"));
+    let j2 = kn_call_json(d, kn_ai_parse(ai, "book a flight to Paris"));
+    t_check("json: default filled, missing listed", kn_contains(j2, "\"cabin\":\"economy\"") && kn_contains(j2, "\"missing\":[\"from\",\"date\"]"));
+    // the dialogue calls the functions
+    let dl = kn_dialog_new(ai);
+    let r = kn_dialog_say(dl, "book 2 seats from pune to goa next friday");
+    t_check("function ran once", calls == 1);
+    t_check("reply uses result values, outputs and defaults", kn_contains(r, "Booked!") && kn_contains(r, "KN") && kn_contains(r, "₹9,000") && kn_contains(r, "economy") && kn_contains(r, "Friday, December 18th"));
+    t_streq("status", kn_dialog_say(dl, "what is the status of flight AI202"), "Flight AI202 is on time.");
+    t_check("cancel asks first", kn_contains(kn_dialog_say(dl, "cancel flight ZZ9"), "Cancel the booking on flight ZZ9? (yes/no)"));
+    t_check("a failing function reaches the reply", kn_contains(kn_dialog_say(dl, "yes"), "there is no booking on ZZ9"));
+    kn_dialog_say(dl, "cancel flight AI202");
+    t_check("a succeeding one", kn_contains(kn_dialog_say(dl, "yes please"), "your booking is cancelled"));
+    // missing arguments are asked for, one by one
+    t_streq("asks from", kn_dialog_say(dl, "book a flight"), "Where will you be flying from?");
+    t_streq("asks to", kn_dialog_say(dl, "pune"), "Where would you like to go?");
+    t_streq("asks date", kn_dialog_say(dl, "mumbai"), "What day do you want to travel?");
+    let r2 = kn_dialog_say(dl, "tomorrow"); t_check("calls when complete", kn_contains(r2, "Booked!") && kn_contains(r2, "Pune") && calls == 2);
+    // an unregistered function is an error, not a crash
+    let ai2 = kn_ai_train(d, kn_train_opts()); let dl2 = kn_dialog_new(ai2);
+    t_check("unregistered function", kn_contains(kn_dialog_say(dl2, "what is the status of flight AI202"), "not registered"));
+    // typed accessors
+    let d3 = kn_domain_parse("domain m\nslot budget: money\nslot date: duration\nslot time: time\nslot cabin: text multi\nintent pay\n  requires: budget\n  example: pay [5 dollars](budget)\nfunction pay_fn\n  intent: pay\n  args: budget, date = PT1H30M, time = 07:45\n");
+    t_check("typed domain parses", d3 != null);
+    let ai3 = kn_ai_train(d3, kn_train_opts()); kn_ai_register(ai3, "pay_fn", &h_money as int);
+    t_check("json: money is an object, defaults typed", kn_contains(kn_call_json(d3, kn_ai_parse(ai3, "pay 12 dollars")), "\"budget\":{\"amount\":12,\"currency\":\"USD\"}") && kn_contains(kn_call_json(d3, kn_ai_parse(ai3, "pay 12 dollars")), "\"time\":\"07:45\""));
+    t_streq("float, money code, seconds, minutes", kn_dialog_say(kn_dialog_new(ai3), "pay 12 dollars"), "12 USD 5400 465 0");
+    // retrieval inside the dialogue
+    let dl4 = kn_dialog_new(ai);
+    t_check("rag: luggage", kn_contains(kn_dialog_say(dl4, "how much luggage can i carry"), "cabin bag"));
+    t_check("rag: dog sentence", kn_contains(kn_dialog_say(dl4, "can i bring my dog on the plane"), "dogs"));
+    t_check("rag: cites its source", kn_contains(kn_dialog_say(dl4, "what is the refund policy"), "Refunds and cancellations"));
+    t_check("rag: refuses what it does not know", kn_contains(kn_dialog_say(dl4, "do you offer free wifi"), "could not find"));
+    // a model file carries the knowledge base
+    t_check("save", kn_ai_save(ai, "/tmp/knlpai_airline.knm"));
+    let ai4 = kn_ai_load("/tmp/knlpai_airline.knm"); t_check("load", ai4 != null && ai4->kb != null && ai4->kb->docs->len == 8);
+    t_check("reloaded model answers from its documents", kn_contains(kn_dialog_say(kn_dialog_new(ai4), "when does check in close"), "check-in"));
+    return t_done();
+}

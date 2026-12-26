@@ -1,0 +1,71 @@
+// gpu.kc -- scoring many utterances at once on a KGPU device.  The sparse part of the intent model (the embedding bag) stays on the host;
+// the two dense layers and the softmax of the whole batch run as tensors on the device (Vulkan, OpenCL, Metal or the CPU interpreter).
+// Build with -DKN_NO_GPU=1 to leave this out when kgpu is not installed.   Author: Divyanshu Sinha (MIT License)
+import "ai.kc";
+
+/// the same on the host, for checking and for machines without a device
+fn kn_nlu_batch_cpu(nlu: *KnNlu, texts: *KnVec) -> *f32 {
+    let d = nlu->dom; let c = nlu->im->c; let B = texts->len;
+    let out = kn_alloc(B * c * 4) as *f32; let p = kn_alloc(c * 8) as *float;
+    for (b in 0..B) {
+        let t = kn_tokenize(kn_vec_str(texts, b)); let all = kn_extract_all(t, d->gaz); let res = kn_resolve(t, all);
+        kn_nlu_intent_scores(nlu, t, res, p);
+        for (k in 0..c) { out[b * c + k] = p[k]; }
+        kn_ents_free(all); kn_vec_free(res); kn_toks_free(t);
+    }
+    kn_free(p as *u8);
+    return out;
+}
+
+#ifndef KN_NO_GPU
+import "kgpu.kc";
+
+/// dense retrieval scores of many questions against every chunk of a knowledge base: a Q x N array of cosine similarities (free with kn_free()).
+/// The embeddings are built on the host; the Q x D by D x N matrix product runs on the device.
+fn kn_kb_dense_gpu(kb: *KnKb, ctx: *KgCtx, queries: *KnVec) -> *f32 {
+    kn_kb_ready(kb);
+    let Q = queries->len; let N = kb->chunks->len;
+    if (Q == 0 || N == 0) { return null; }
+    let qe = kn_kb_query_embeddings(kb, queries);
+    let kt = kn_alloc(KN_DIM * N * 4) as *f32;
+    for (c in 0..N) { for (k in 0..KN_DIM) { kt[k * N + c] = kb->emb[c * KN_DIM + k]; } }
+    var sq: int[4] = [Q, KN_DIM, 1, 1]; var sk: int[4] = [KN_DIM, N, 1, 1];
+    let tq = kt_from_host(ctx, qe as *u8, 2, &sq[0], KT_DT_F32); let tk = kt_from_host(ctx, kt as *u8, 2, &sk[0], KT_DT_F32);
+    kn_free(qe as *u8); kn_free(kt as *u8);
+    if (tq == null || tk == null) { return null; }
+    let r = kt_matmul(tq, tk); if (r == null) { return null; }
+    let out = kt_to_host(r) as *f32;
+    kt_free(tq); kt_free(tk); kt_free(r);
+    return out;
+}
+
+/// intent probabilities of every text: a B x C array of f32 (free with kn_free()).  null on a device error (kg_error() says which).
+fn kn_nlu_batch_gpu(nlu: *KnNlu, ctx: *KgCtx, texts: *KnVec) -> *f32 {
+    let d = nlu->dom; let m = nlu->im; let B = texts->len; let h = m->h; let c = m->c;
+    let x = kn_alloc(B * h * 4) as *f32;
+    for (b in 0..B) {
+        let t = kn_tokenize(kn_vec_str(texts, b)); let all = kn_extract_all(t, d->gaz); let res = kn_resolve(t, all);
+        let feats = kn_intent_feats(d, t, res, nlu->nf);
+        for (j in 0..h) { x[b * h + j] = 0.0; }
+        for (k in 0..feats->len) { let row = feats->p[k] * h; for (j in 0..h) { x[b * h + j] += m->e[row + j]; } }
+        if (feats->len > 0) { let s = 1.0 / feats->len as float; for (j in 0..h) { x[b * h + j] = x[b * h + j] * s; } }
+        kn_vec_free(feats); kn_ents_free(all); kn_vec_free(res); kn_toks_free(t);
+    }
+    // KGPU wants weights as [in, out]; the model stores [out][in]
+    let w1 = kn_alloc(h * h * 4) as *f32; for (o in 0..h) { for (i in 0..h) { w1[i * h + o] = m->w1[o * h + i]; } }
+    let w2 = kn_alloc(h * c * 4) as *f32; for (o in 0..c) { for (i in 0..h) { w2[i * c + o] = m->w2[o * h + i]; } }
+    var sx: int[4] = [B, h, 1, 1]; var sw1: int[4] = [h, h, 1, 1]; var sb1: int[4] = [h, 1, 1, 1]; var sw2: int[4] = [h, c, 1, 1]; var sb2: int[4] = [c, 1, 1, 1];
+    let tx = kt_from_host(ctx, x as *u8, 2, &sx[0], KT_DT_F32);
+    let tw1 = kt_from_host(ctx, w1 as *u8, 2, &sw1[0], KT_DT_F32); let tb1 = kt_from_host(ctx, m->b1 as *u8, 1, &sb1[0], KT_DT_F32);
+    let tw2 = kt_from_host(ctx, w2 as *u8, 2, &sw2[0], KT_DT_F32); let tb2 = kt_from_host(ctx, m->b2 as *u8, 1, &sb2[0], KT_DT_F32);
+    kn_free(x as *u8); kn_free(w1 as *u8); kn_free(w2 as *u8);
+    if (tx == null || tw1 == null || tb1 == null || tw2 == null || tb2 == null) { return null; }
+    let z0 = kt_dense(tx, tw1, tb1, 0); if (z0 == null) { return null; }
+    let z = kt_tanh(z0); if (z == null) { return null; }
+    let lg = kt_dense(z, tw2, tb2, 0); if (lg == null) { return null; }
+    let pr = kt_softmax(lg); if (pr == null) { return null; }
+    let out = kt_to_host(pr) as *f32;
+    kt_free(tx); kt_free(tw1); kt_free(tb1); kt_free(tw2); kt_free(tb2); kt_free(z0); kt_free(z); kt_free(lg); kt_free(pr);
+    return out;
+}
+#endif

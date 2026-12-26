@@ -1,0 +1,42 @@
+// no leaks on the request paths: every operation is repeated and the number of live heap blocks must not grow
+import "common.kc";
+
+var ai: *KnAi; var dl: *KnDialog; var vals: *KnVals;
+fn h_ok(a: *KnArgs) -> *u8 { kn_args_out(a, "ref", "X1"); return kn_args_keep(a, sprintf("%d seats", kn_args_int(a, "passengers", 1))); }
+fn h_fail(a: *KnArgs) -> *u8 { kn_set_error(kn_args_keep(a, sprintf("no booking on %s", kn_args_get(a, "flight_no")))); return null; }
+
+fn o_tokenize() { let t = kn_tokenize("book 2 tickets from delhi to goa next friday at 5 pm for $20"); kn_toks_free(t); }
+fn o_entities() { let t = kn_tokenize("pay 2.5 lakh rupees by 5th of march at half past six"); let a = kn_extract_all(t, ai->dom->gaz); let r = kn_resolve(t, a); kn_vec_free(r); kn_ents_free(a); kn_toks_free(t); }
+fn o_parse() { let f = kn_ai_parse(ai, "book 2 tickets from delhi to goa next friday at 5 pm"); let j = kn_frame_json(ai->dom, f); kn_free(j); let c = kn_call_json(ai->dom, f); kn_free(c); kn_frame_free(f); }
+fn o_reply() { let f = kn_ai_parse(ai, "book 2 tickets from delhi to goa next friday"); let s = kn_ai_reply_to(ai, f); kn_free(s); kn_frame_free(f); }
+fn o_render() { let s = kn_render(ai->dom, "[a|b] {passengers:words} {passengers:noun=seat} on {date}{if passengers} ok{end} {if !x}-{else}+{end}", vals); kn_free(s); }
+fn o_nlg() { let s = kn_nlg_say(ai->dom, "book_flight", vals); kn_free(s); }
+fn o_gen() { let s = kn_gen_say(ai->gen, ai->dom, "book_flight", vals, 0); kn_free(s); let s2 = kn_gen_say(ai->gen, ai->dom, "book_flight", vals, 3); kn_free(s2); }
+fn o_kb() { let a = kn_kb_answer(ai->kb, "how heavy can my checked baggage be", null, null, 3, 0.25, 0.4, 2); kn_answer_free(a); let h = kn_kb_search(ai->kb, "refund policy", null, null, 3); kn_hits_free(h); }
+fn o_dialog() {
+    kn_free(kn_dialog_say(dl, "hello")); kn_free(kn_dialog_say(dl, "book a flight")); kn_free(kn_dialog_say(dl, "pune")); kn_free(kn_dialog_say(dl, "goa")); kn_free(kn_dialog_say(dl, "next friday"));
+    kn_free(kn_dialog_say(dl, "cancel flight ZZ9")); kn_free(kn_dialog_say(dl, "no, make it flight AI202")); kn_free(kn_dialog_say(dl, "yes")); kn_free(kn_dialog_say(dl, "how much luggage can i carry")); kn_free(kn_dialog_say(dl, "do you offer free wifi")); kn_free(kn_dialog_say(dl, "what is the weather"));
+}
+fn blocks() -> int { let m = mem_stats(); return m.heap_allocs - m.heap_frees; }
+fn bytes() -> int { let m = mem_stats(); return m.heap_bytes_in_use; }
+fn steady(name: *u8, op: fn(), n: int) {
+    for (i in 0..15) { op(); }
+    let b0 = blocks(); let y0 = bytes();
+    for (i in 0..n) { op(); }
+    let grown = blocks() - b0; let gb = bytes() - y0;
+    if (grown > 2 || gb > 512) { println("  ", name, ": +", grown, "blocks,", gb, "bytes over", n, "calls"); }
+    t_check(name, grown <= 2 && gb <= 512);
+}
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    let d = t_domain("airline.knl"); if (d == null) { return 1; }
+    ai = kn_ai_train(d, kn_train_opts());
+    kn_ai_register(ai, "book_flight", &h_ok as int); kn_ai_register(ai, "check_status", &h_ok as int); kn_ai_register(ai, "cancel_booking", &h_fail as int);
+    kn_ai_load_kb(ai, "data/airline_policy.kb"); if (ai->kb == null || ai->kb->docs->len == 0) { kn_ai_load_kb(ai, "../data/airline_policy.kb"); }
+    dl = kn_dialog_new(ai);
+    vals = kn_vals_new(); kn_vals_set(vals, "from", "Pune"); kn_vals_set(vals, "to", "Goa"); kn_vals_set(vals, "date", "2026-12-18"); kn_vals_set(vals, "passengers", "2");
+    steady("tokenize", o_tokenize, 300); steady("entities", o_entities, 300); steady("parse + json + call json", o_parse, 200); steady("reply with a function call", o_reply, 150);
+    steady("template render", o_render, 300); steady("template selection", o_nlg, 200); steady("learned generator", o_gen, 100);
+    steady("retrieval", o_kb, 150); steady("dialogue of nine turns (functions, errors, RAG, refusal)", o_dialog, 40);
+    return t_done();
+}

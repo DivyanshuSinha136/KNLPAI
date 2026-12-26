@@ -1,0 +1,313 @@
+// gen.kc -- the learned generator.  From the domain's "say:" pairs (slots => text) it learns, per dialogue act, how sentences are
+// built: values are replaced by slot placeholders (delexicalization), an act-conditioned trigram language model with back-off is
+// counted, and generation is a beam search (or sampling) that may only emit the placeholders of the given slots, each once, and may only
+// stop when every slot that the act normally mentions has been said.  The placeholders are then filled with the values, said by type.
+// Author: Divyanshu Sinha (MIT License)
+import "nlg.kc";
+
+struct KnGen { cnt: *KnMap, succ: *KnMap }
+struct KnHyp { toks: *KnVec, score: float, mask: int, done: int }
+
+fn kn_gen_new() -> *KnGen { let g = kn_alloc(sizeof(KnGen)) as *KnGen; g->cnt = kn_map_new(); g->succ = kn_map_new(); return g; }
+fn kn_sep() -> *u8 { return "\x01"; }
+fn kn_k2(a: *u8, b: *u8) -> *u8 { let x = kn_cat(a, kn_sep()); let y = kn_cat(x, b); kn_free(x); return y; }
+fn kn_k3(a: *u8, b: *u8, c: *u8) -> *u8 { let x = kn_k2(a, b); let y = kn_k2(x, c); kn_free(x); return y; }
+fn kn_k4(a: *u8, b: *u8, c: *u8, d: *u8) -> *u8 { let x = kn_k3(a, b, c); let y = kn_k2(x, d); kn_free(x); return y; }
+fn kn_ph(name: *u8) -> *u8 { return kn_cat(kn_cat("zq_", name), "_qz"); }
+fn kn_is_ph(w: *u8) -> bool { return kn_starts(w, "zq_") && kn_ends(w, "_qz"); }
+fn kn_ph_name(w: *u8) -> *u8 { return kn_dupn(w + 3, strlen(w) - 6); }
+
+/// count one occurrence of `w` after the context `ctx`
+fn kn_lm_add(g: *KnGen, ctx: *u8, w: *u8) {
+    let key = kn_k2(ctx, w); let ck = kn_cat("C\x01", ctx);
+    if (!kn_map_has(g->cnt, key)) {
+        var lst = kn_map_get(g->succ, ctx, 0) as *KnVec;
+        if (lst == null) { lst = kn_vec_new(); kn_map_put(g->succ, ctx, lst as int); }
+        kn_vec_push(lst, kn_dup(w) as int);
+    }
+    kn_map_add(g->cnt, key, 1); kn_map_add(g->cnt, ck, 1);
+    kn_free(key); kn_free(ck);
+}
+fn kn_ctx_levels(act: *u8, w1: *u8, w2: *u8, out: *KnVec) {      // five contexts, most specific first
+    kn_vec_push(out, kn_k4("T", act, w1, w2) as int);
+    kn_vec_push(out, kn_k3("B", act, w2) as int);
+    kn_vec_push(out, kn_k3("t", w1, w2) as int);
+    kn_vec_push(out, kn_k2("b", w2) as int);
+    kn_vec_push(out, kn_dup("u") as int);
+}
+
+/// replace each slot value that appears in `text` by its placeholder; returns the delexicalized token list and sets *mask bits (per slot index in names)
+fn kn_delex(d: *KnDomain, say: *KnSay, mentioned: *int) -> *KnVec {
+    // candidate surfaces: the value as given and the value said by its type
+    let surf = kn_vec_new(); let who = kn_vec_new();
+    for (i in 0..say->names->len) {
+        let nm = kn_vec_str(say->names, i); let v = kn_vec_str(say->vals, i); let kind = kn_slot_kind_of(d, nm);
+        kn_vec_push(surf, kn_dup(v) as int); kn_vec_push(who, i);
+        if (kind == KN_E_DATE) { for (st in 0..5) { kn_vec_push(surf, kn_say_date(v, st) as int); kn_vec_push(who, i); } }
+        else if (kind != 0) { let sv = kn_say_value(kind, v); kn_vec_push(surf, sv as int); kn_vec_push(who, i); if (kind == KN_E_TIME) { kn_vec_push(surf, kn_say_time(v, 1) as int); kn_vec_push(who, i); } }
+    }
+    // longest surface first
+    var sw = true;
+    while (sw) { sw = false; for (a in 1..surf->len) { if (strlen(kn_vec_str(surf, a)) > strlen(kn_vec_str(surf, a - 1))) { let x = surf->p[a]; surf->p[a] = surf->p[a - 1]; surf->p[a - 1] = x; let y = who->p[a]; who->p[a] = who->p[a - 1]; who->p[a - 1] = y; sw = true; } } }
+    let text = say->text; let n = strlen(text); let sb = kn_sb_new(); var i = 0;
+    while (i < n) {
+        var hit = false;
+        if (i == 0 || !kn_isalnum(text[i - 1])) {
+            for (k in 0..surf->len) {
+                let s = kn_vec_str(surf, k); let L = strlen(s);
+                if (L == 0 || i + L > n) { continue; }
+                var ok = true; for (q in 0..L) { if (kn_lc(text[i + q]) != kn_lc(s[q])) { ok = false; break; } }
+                if (ok && !kn_isalnum(text[i + L]) && *mentioned != -1) {
+                    let nm = kn_vec_str(say->names, who->p[k]);
+                    kn_sb_c(sb, ' '); kn_sb_s(sb, kn_ph(nm)); kn_sb_c(sb, ' ');
+                    *mentioned = *mentioned | (1 << who->p[k]);
+                    i = i + L; hit = true; break;
+                }
+            }
+        }
+        if (!hit) { kn_sb_c(sb, text[i]); i++; }
+    }
+    let delexed = kn_sb_take(sb);
+    let t = kn_tokenize_lang(delexed, say->lang >= 0 ? say->lang : kn_detect_lang(delexed)); let out = kn_vec_new();
+    // the words keep their own spelling (German nouns, accents, Devanagari signs); only the first word of a sentence is lower-cased
+    var start = true;
+    for (k in 0..t->n) {
+        let f = kn_tok(t, k);
+        if (kn_is_ph(f) || t->kind[k] == KN_T_PUNCT) { kn_vec_push(out, kn_dup(f) as int); }
+        else {
+            let surf = kn_dupn(t->src + t->lo[k], t->hi[k] - t->lo[k]);
+            if (start) { kn_vec_push(out, kn_lower_u(surf) as int); kn_free(surf); } else { kn_vec_push(out, surf as int); }
+        }
+        let sent_end = t->kind[k] == KN_T_PUNCT && (kn_eq(f, ".") || kn_eq(f, "!") || kn_eq(f, "?") || kn_eq(f, "\xC2\xA1") || kn_eq(f, "\xC2\xBF") || kn_eq(f, "\xE3\x80\x82") || kn_eq(f, "\xEF\xBC\x81") || kn_eq(f, "\xEF\xBC\x9F") || kn_eq(f, "\xE0\xA5\xA4") || kn_eq(f, "\xD8\x9F"));
+        start = sent_end;
+    }
+    kn_toks_free(t); kn_free(delexed);
+    return out;
+}
+
+/// learn from every `say:` pair of the domain
+/// the key under which the model keeps the sentences of an act in a language
+fn kn_gen_act_key(act: *u8, lang: int) -> *u8 { if (lang < 0) { return kn_dup(act); } return kn_wrap(act, ".", kn_lang_name(lang)); }
+fn kn_gen_train(d: *KnDomain) -> *KnGen {
+    let g = kn_gen_new();
+    let saved_lang = kn_cur_lang;
+    for (ai in 0..d->acts->len) {
+        let a = kn_dom_act(d, ai);
+        for (si in 0..a->says->len) {
+            let say = a->says->p[si] as *KnSay;
+            if (say->lang >= 0) { kn_set_lang(say->lang); }                // values are said in the language of the sentence they are found in
+            let akey = kn_gen_act_key(a->name, say->lang);
+            var mask = 0; let toks = kn_delex(d, say, &mask);
+            // mention statistics: which given slots does this act put in its sentences
+            for (k in 0..say->names->len) {
+                let nm = kn_vec_str(say->names, k);
+                let nk = kn_k3("N", akey, nm); kn_map_add(g->cnt, nk, 1); kn_free(nk);
+                if ((mask >> k) & 1 != 0) { let mk = kn_k3("M", akey, nm); kn_map_add(g->cnt, mk, 1); kn_free(mk); }
+            }
+            let seq = kn_vec_new();
+            kn_vec_push(seq, kn_dup("<s>") as int); kn_vec_push(seq, kn_dup("<s>") as int);
+            for (k in 0..toks->len) { kn_vec_push(seq, toks->p[k]); }
+            kn_vec_push(seq, kn_dup("</s>") as int);
+            for (p in 2..seq->len) {
+                let w1 = kn_vec_str(seq, p - 2); let w2 = kn_vec_str(seq, p - 1); let w = kn_vec_str(seq, p);
+                let ctxs = kn_vec_new(); kn_ctx_levels(akey, w1, w2, ctxs);
+                for (l in 0..ctxs->len) { kn_lm_add(g, kn_vec_str(ctxs, l), w); }
+                kn_vec_free_deep(ctxs);
+            }
+            kn_vec_free(seq); kn_free(akey);
+        }
+    }
+    kn_set_lang(saved_lang);
+    return g;
+}
+fn kn_gen_has_key(g: *KnGen, key: *u8) -> bool { let k = kn_k3("T", key, "<s>"); let c = kn_k2(k, "<s>"); let r = kn_map_has(g->succ, c); kn_free(k); kn_free(c); return r; }
+/// the key to generate `act` with in the current language: its sentences in that language, else the untagged ones; null when there are none
+fn kn_gen_resolve(g: *KnGen, act: *u8) -> *u8 {
+    let kl = kn_gen_act_key(act, kn_cur_lang);
+    if (kn_gen_has_key(g, kl)) { return kl; }
+    kn_free(kl);
+    if (kn_gen_has_key(g, act)) { return kn_dup(act); }
+    return null;
+}
+fn kn_gen_has_act(g: *KnGen, act: *u8) -> bool { let k = kn_gen_resolve(g, act); if (k == null) { return false; } kn_free(k); return true; }
+
+/// P(w | contexts) by interpolating the levels; weights favour the act-specific trigram
+fn kn_lm_prob(g: *KnGen, ctxs: *KnVec, w: *u8) -> float {
+    var lam: float[5] = [0.5, 0.2, 0.15, 0.1, 0.05];
+    var p = 0.0; var wsum = 0.0;
+    for (l in 0..5) {
+        let ctx = kn_vec_str(ctxs, l);
+        let ck = kn_cat("C\x01", ctx); let tot = kn_map_get(g->cnt, ck, 0); kn_free(ck);
+        if (tot == 0) { continue; }
+        let key = kn_k2(ctx, w); let c = kn_map_get(g->cnt, key, 0); kn_free(key);
+        p += lam[l] * c as float / tot as float; wsum += lam[l];
+    }
+    if (wsum == 0.0) { return 0.0; }
+    return p / wsum;
+}
+fn kn_gen_candidates(g: *KnGen, ctxs: *KnVec) -> *KnVec {
+    let out = kn_vec_new();
+    for (l in 0..3) {
+        let lst = kn_map_get(g->succ, kn_vec_str(ctxs, l), 0) as *KnVec;
+        if (lst == null) { continue; }
+        for (k in 0..lst->len) { if (kn_vec_find(out, kn_vec_str(lst, k)) < 0) { kn_vec_push(out, lst->p[k]); } }
+    }
+    if (out->len == 0) {
+        let lst = kn_map_get(g->succ, kn_vec_str(ctxs, 3), 0) as *KnVec;
+        if (lst != null) { for (k in 0..lst->len) { kn_vec_push(out, lst->p[k]); } }
+    }
+    return out;
+}
+
+fn kn_hyp_copy(h: *KnHyp) -> *KnHyp {
+    let c = kn_alloc(sizeof(KnHyp)) as *KnHyp; c->toks = kn_vec_new();
+    for (i in 0..h->toks->len) { kn_vec_push(c->toks, h->toks->p[i]); }          // token strings are shared and never freed individually
+    c->score = h->score; c->mask = h->mask; c->done = h->done; return c;
+}
+
+/// the slots of `vals` that the act's sentences normally mention: bit i is set for vals->names[i] when it must be said
+fn kn_gen_required(g: *KnGen, act: *u8, vals: *KnVals, mentionable: *int) -> int {
+    var req = 0; *mentionable = 0;
+    for (i in 0..vals->names->len) {
+        let nm = kn_vec_str(vals->names, i);
+        let nk = kn_k3("N", act, nm); let mk = kn_k3("M", act, nm);
+        let n = kn_map_get(g->cnt, nk, 0); let m = kn_map_get(g->cnt, mk, 0);
+        kn_free(nk); kn_free(mk);
+        if (m > 0) { *mentionable = *mentionable | (1 << i); }
+        if (n > 0 && m * 2 >= n) { req = req | (1 << i); }
+        if (n == 0 && m == 0) { /* a slot the act has never seen is not said */ }
+    }
+    return req;
+}
+
+/// generate with beam search (sample == 0) or by sampling with the given seed.  Returns the delexicalized tokens, or null.
+fn kn_gen_tokens(g: *KnGen, act: *u8, vals: *KnVals, sample: int, width: int) -> *KnVec {
+    kn_arena_begin();
+    let tmp = kn_gen_tokens_in(g, act, vals, sample, width);
+    var out: *KnVec = null;
+    if (tmp != null) {                                   // the tokens are strings of the model (not of the arena): copy the list to the heap
+        let d = kn_arena_pause(); out = kn_vec_new();
+        for (i in 0..tmp->len) { kn_vec_push(out, tmp->p[i]); }
+        kn_arena_resume(d);
+    }
+    kn_arena_end();
+    return out;
+}
+fn kn_gen_tokens_in(g: *KnGen, act: *u8, vals: *KnVals, sample: int, width: int) -> *KnVec {
+    var mentionable = 0; let req = kn_gen_required(g, act, vals, &mentionable);
+    let rng = kn_rng(sample + 12345);
+    var beam = kn_vec_new();
+    let h0 = kn_alloc(sizeof(KnHyp)) as *KnHyp; h0->toks = kn_vec_new(); kn_vec_push(h0->toks, kn_dup("<s>") as int); kn_vec_push(h0->toks, kn_dup("<s>") as int);
+    kn_vec_push(beam, h0 as int);
+    var finished: *KnHyp = null; var fbest = -1000000000.0;
+    for (step in 0..48) {
+        let next = kn_vec_new();
+        for (bi in 0..beam->len) {
+            let h = beam->p[bi] as *KnHyp;
+            let L = h->toks->len;
+            let ctxs = kn_vec_new(); kn_ctx_levels(act, kn_vec_str(h->toks, L - 2), kn_vec_str(h->toks, L - 1), ctxs);
+            let cands = kn_gen_candidates(g, ctxs);
+            // sampling draws one token; the beam extends with all of them
+            let probs = kn_alloc((cands->len + 1) * 8) as *float; var psum = 0.0;
+            for (c in 0..cands->len) {
+                let w = kn_vec_str(cands, c); var ok = true;
+                if (kn_is_ph(w)) {
+                    let nm = kn_ph_name(w); let idx = kn_vals_find(vals, nm); kn_free(nm);
+                    if (idx < 0 || (h->mask >> idx) & 1 != 0 || (mentionable >> idx) & 1 == 0) { ok = false; }
+                } else if (kn_eq(w, "</s>")) { if ((h->mask & req) != req) { ok = false; } }
+                probs[c] = ok ? kn_lm_prob(g, ctxs, w) : 0.0; psum += probs[c];
+            }
+            if (sample > 0 && psum > 0.0) {
+                var r = kn_rng_f(rng) * psum; var pick = -1;
+                for (c in 0..cands->len) { if (probs[c] > 0.0) { pick = c; if (r < probs[c]) { break; } r = r - probs[c]; } }
+                for (c in 0..cands->len) { if (c != pick) { probs[c] = 0.0; } }
+            }
+            for (c in 0..cands->len) {
+                if (probs[c] <= 0.0) { continue; }
+                let w = kn_vec_str(cands, c);
+                let nh = kn_hyp_copy(h); kn_vec_push(nh->toks, w as int);
+                nh->score = h->score + log(probs[c]);
+                if (kn_is_ph(w)) { let nm = kn_ph_name(w); nh->mask = nh->mask | (1 << kn_vals_find(vals, nm)); kn_free(nm); }
+                if (kn_eq(w, "</s>")) {
+                    nh->done = 1;
+                    let norm = nh->score / (nh->toks->len - 2) as float;
+                    if (norm > fbest) { fbest = norm; finished = nh; }
+                } else { kn_vec_push(next, nh as int); }
+            }
+            kn_free(probs as *u8);
+        }
+        // keep the best `width` (selection sort on score; the beam is small)
+        var sel = kn_vec_new();
+        let take = kn_min(width, next->len);
+        for (k in 0..take) {
+            var bi2 = -1; for (q in 0..next->len) { if (next->p[q] != 0 && (bi2 < 0 || (next->p[q] as *KnHyp)->score > (next->p[bi2] as *KnHyp)->score)) { bi2 = q; } }
+            kn_vec_push(sel, next->p[bi2]); next->p[bi2] = 0;
+        }
+        beam = sel;
+        if (beam->len == 0) { break; }
+        // stop early when the best finished hypothesis beats every open one
+        if (finished != null) { let top = beam->p[0] as *KnHyp; if (top->score / (top->toks->len - 1) as float < fbest) { break; } }
+    }
+    if (finished == null) { return null; }
+    let out = kn_vec_new();
+    for (i in 2..finished->toks->len - 1) { kn_vec_push(out, finished->toks->p[i]); }
+    return out;
+}
+
+/// the punctuation of the current language for an ASCII mark ("." -> 。 in Chinese and Japanese, "?" -> ؟ in Arabic)
+fn kn_native_punct(w: *u8) -> *u8 {
+    let l = kn_cur_lang; if (strlen(w) != 1) { return w; }
+    let c = w[0] as int;
+    if (l == KL_ZH || l == KL_JA) {
+        if (c == '.') { return "。"; } if (c == ',') { return l == KL_JA ? "、" : "，"; } if (c == '?') { return "？"; } if (c == '!') { return "！"; } if (c == ':') { return "："; }
+    }
+    if (l == KL_AR) { if (c == ',') { return "،"; } if (c == '?') { return "؟"; } }
+    if (l == KL_HI && c == '.') { return "।"; }
+    return w;
+}
+fn kn_first_cjk(s: *u8) -> bool { var cp = 0; if (s[0] == 0) { return false; } kn_utf8_next(s, 0, &cp); let c = kn_cp_class(cp); return c == KC_HAN || c == KC_HIRA || c == KC_KATA; }
+fn kn_last_cjk(s: *u8, n: int) -> bool {
+    if (n == 0) { return false; }
+    var i = n - 1; while (i > 0 && (s[i] & 0xC0) == 0x80) { i--; }
+    var cp = 0; kn_utf8_next(s, i, &cp); let c = kn_cp_class(cp); return c == KC_HAN || c == KC_HIRA || c == KC_KATA || cp == 0x3002 || cp == 0xFF0C || cp == 0x3001;
+}
+/// fill the placeholders and tidy the text: words are separated by spaces except next to Chinese and Japanese characters
+fn kn_gen_realize(d: *KnDomain, toks: *KnVec, vals: *KnVals) -> *u8 {
+    let sb = kn_sb_new(); var after_open = false;
+    for (i in 0..toks->len) {
+        let w = kn_vec_str(toks, i); var piece: *u8 = null; var owned = false;
+        if (kn_is_ph(w)) { let nm = kn_ph_name(w); let v = kn_vals_get(vals, nm); if (v != null) { piece = kn_say_slot(d, nm, v); owned = true; } kn_free(nm); }
+        else if (kn_eq(w, "i") && kn_cur_lang == KL_EN) { piece = "I"; }
+        else if (kn_starts(w, "i'") && kn_cur_lang == KL_EN) { piece = kn_wrap("I", w + 1, ""); owned = true; }
+        else { piece = kn_native_punct(w); }
+        if (piece == null) { continue; }
+        if (sb->len > 0 && !after_open && !kn_last_cjk(sb->p, sb->len) && !kn_first_cjk(piece)) { kn_sb_c(sb, ' '); }
+        kn_sb_s(sb, piece);
+        after_open = kn_eq(piece, "\xC2\xA1") || kn_eq(piece, "\xC2\xBF") || kn_eq(piece, "\xC2\xAB") || kn_eq(piece, "(");        // no space after ¡ ¿ « (
+        if (owned) { kn_free(piece); }
+    }
+    let raw = kn_sb_take(sb); let out = kn_polish(raw); kn_free(raw); return out;
+}
+/// one sentence for the act and slots from the learned model; null (kn_error says why) when the act was not in the training pairs.
+/// sample == 0: the best sentence (beam search); otherwise a random one (the seed picks which).
+fn kn_gen_say(g: *KnGen, d: *KnDomain, act: *u8, vals: *KnVals, sample: int) -> *u8 {
+    let key = kn_gen_resolve(g, act);
+    if (key == null) { kn_set_error("the generator has no training pairs for this act"); return null; }
+    var tries = sample == 0 ? 1 : 25;
+    for (a in 0..tries) {
+        let toks = kn_gen_tokens(g, key, vals, sample == 0 ? 0 : sample * 101 + a, sample == 0 ? 12 : 1);
+        if (toks != null) { let r = kn_gen_realize(d, toks, vals); kn_vec_free(toks); kn_free(key); return r; }
+    }
+    kn_free(key);
+    kn_set_error("the generator could not say all the slots");
+    return null;
+}
+/// a few distinct sentences
+fn kn_gen_variants(g: *KnGen, d: *KnDomain, act: *u8, vals: *KnVals, count: int) -> *KnVec {
+    let out = kn_vec_new();
+    let first = kn_gen_say(g, d, act, vals, 0);
+    if (first != null) { kn_vec_push(out, first as int); }
+    var s = 1;
+    while (out->len < count && s < count * 12) { let t = kn_gen_say(g, d, act, vals, s); s++; if (t != null && kn_vec_find(out, t) < 0) { kn_vec_push(out, t as int); } }
+    return out;
+}

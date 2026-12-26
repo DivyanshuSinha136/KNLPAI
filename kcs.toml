@@ -1,0 +1,14 @@
+[package]
+name = "knlpai"
+version = "1.2.0"
+description = "NLU + NLG for KingCobra: text to intent and slots, slots to text. Entity extraction, intent classifier, slot tagger, templates, learned generator, dialogue manager, function mapping (arguments are slots) and RAG. No C."
+license = "MIT"
+authors = ["Divyanshu Sinha"]
+kind = "exe"
+entry = "tools/knlpai.kc"
+
+[build]
+opt = 1
+
+[test]
+dir = "tests"

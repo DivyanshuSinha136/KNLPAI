@@ -1,0 +1,159 @@
+// rag_lang.kc -- what retrieval needs per language: stop words, light stemmers (Spanish, German, Russian, Arabic, Hindi), character bigrams
+// for Chinese and Japanese (which have no spaces), and code-point aware helpers (edit distance, character n-grams, script of a letter).
+// The lists are short on purpose: they are for matching words of a question to words of a document, not for linguistics.
+// The rules were written from general knowledge of each language; a native speaker's review is welcome.   Author: Divyanshu Sinha (MIT License)
+import "nlg.kc";
+
+const KS_LATIN = 0;
+const KS_CYR = 1;
+const KS_ARAB = 2;
+const KS_DEVA = 3;
+const KS_CJK = 4;
+
+/// the script of a letter: latin (also accented), cyrillic, arabic, devanagari, or cjk (han, hiragana, katakana)
+fn kn_cp_script(cp: int) -> int {
+    if (cp >= 0x400 && cp <= 0x52F) { return KS_CYR; }
+    if ((cp >= 0x600 && cp <= 0x6FF) || (cp >= 0x750 && cp <= 0x77F) || (cp >= 0xFB50 && cp <= 0xFEFF)) { return KS_ARAB; }
+    if (cp >= 0x900 && cp <= 0x97F) { return KS_DEVA; }
+    let c = kn_cp_class(cp);
+    if (c == KC_HAN || c == KC_HIRA || c == KC_KATA) { return KS_CJK; }
+    return KS_LATIN;
+}
+fn kn_word_script(w: *u8) -> int { var cp = 0; if (w[0] == 0) { return KS_LATIN; } kn_utf8_next(w, 0, &cp); return kn_cp_script(cp); }
+
+// ---------------------------------------------------------------- stop words (written in normal spelling, folded when the map is built)
+var kn_stop_maps: *KnVec;
+fn kn_stop_list(lang: int) -> *u8 {
+    if (lang == KL_ES) { return "el la los las un una unos unas de del al y o u e ni pero si que como en con por para sin sobre entre desde hasta es son ser fue era eres soy somos esta estan estoy hay ha han he habia se me te nos le les lo mi tu su sus mis tus este estos estas ese esa eso esos esas quien quienes cual cuales cuando donde cuanto cuanta cuantos cuantas puedo puede pueden quiero quiere debo debe tiene tengo hace hacer muy mas menos tambien ya hola favor gracias"; }
+    if (lang == KL_DE) { return "der die das den dem des ein eine einen einem einer eines und oder aber wenn dass ob als wie in im an am auf aus bei mit nach von vom zu zum zur für über unter vor durch gegen ohne um ist sind war waren sein bin bist seid wird werden wurde hat haben hatte kann können muss müssen soll sollen darf will möchte ich du er sie es wir ihr mein dein unser mich mir dich dir ihn ihm uns euch ihnen man auch noch schon sehr nur hier da dort was wer wo wann warum wieso welche welcher welches wieviel bitte danke hallo"; }
+    if (lang == KL_RU) { return "и в во не что он на я с со как а то все она так его но да ты к у же вы за бы по только ее мне было вот от меня еще о из ему теперь когда даже ну ли если уже или ни быть был него до вас там потом себя ничего ей может они тут где есть надо ней для мы тебя их чем была сам чтоб без будто чего раз тоже себе под будет ж тогда кто этот того потому этого какой совсем ним здесь этом один почти мой тем чтобы нее сейчас были куда зачем всех можно при об другой после над больше тот через эти нас про всего них какая много разве эту этой перед том такой им более между скажите подскажите пожалуйста здравствуйте привет"; }
+    if (lang == KL_HI) { return "का की के में है हैं था थी थे हो से को पर और या एक यह वह ये वे इस उस जो कि कर करना करने किया तो भी ही मैं मुझे हम आप तुम क्या कैसे कब कहाँ कौन कितना कितनी कितने क्यों सकता सकती सकते चाहिए लिए साथ बाद पहले अगर तक द्वारा रहा रही रहे गया गई गए होता होती होते नमस्ते कृपया"; }
+    if (lang == KL_AR) { return "في من على إلى الى عن مع هذا هذه ذلك تلك هو هي هم هن أنا نحن أنت أنتم التي الذي الذين كان كانت يكون تكون ما ماذا متى أين كيف لماذا هل أن إن قد كل بعض أو و ثم لكن حتى عند بعد قبل لي لك له لها يمكن يمكنني أريد اريد مرحبا شكرا"; }
+    return "";
+}
+fn kn_stop_init() {
+    if (kn_stop_maps != null) { return; }
+    kn_stop_maps = kn_vec_new();
+    for (l in 0..KL_COUNT) {
+        let m = kn_map_new(); let f = kn_fold(kn_stop_list(l)); let ws = kn_split(f, ' ', true);
+        for (i in 0..ws->len) { kn_map_put(m, kn_vec_str(ws, i), 1); }
+        kn_vec_push(kn_stop_maps, m as int);
+    }
+}
+/// is `w` (a folded word) a stop word of the language?
+fn kn_is_stop_l(lang: int, w: *u8) -> bool { kn_stop_init(); if (lang < 0 || lang >= KL_COUNT) { return false; } return kn_map_has(kn_stop_maps->p[lang] as *KnMap, w); }
+
+// ---------------------------------------------------------------- stemmers
+/// remove the longest suffix of the space-separated list `sufs` that leaves at least `minleft` code points
+fn kn_strip_suf(w: *u8, sufs: *u8, minleft: int) -> *u8 {
+    let n = strlen(w); let parts = kn_split(sufs, ' ', true); var best = 0;
+    for (i in 0..parts->len) {
+        let s = kn_vec_str(parts, i); let L = strlen(s);
+        if (L > best && L < n && kn_ends(w, s)) { let rest = kn_dupn(w, n - L); let cps = kn_utf8_count(rest); kn_free(rest); if (cps >= minleft) { best = L; } }
+    }
+    kn_vec_free_deep(parts);
+    return kn_dupn(w, n - best);
+}
+fn kn_stem_es(w: *u8) -> *u8 {
+    var r = kn_dup(w);
+    var s = kn_strip_suf(r, "amientos imientos amiento imiento aciones iciones acion icion ciones cion mente ando iendo ados idos adas idas ada ida ado ido ar er ir", 4); kn_free(r); r = s;
+    s = kn_strip_suf(r, "ces es s", 3); if (kn_ends(r, "ces") && strlen(r) > 4) { r[strlen(r) - 3] = 'z'; r[strlen(r) - 2] = 0; s = kn_dup(r); } kn_free(r); r = s;
+    s = kn_strip_suf(r, "a o e", 4); kn_free(r); r = s;
+    return r;
+}
+fn kn_stem_de(w: *u8) -> *u8 {
+    var r = kn_dup(w);
+    var s = kn_strip_suf(r, "ungen ung keiten keit heiten heit lich ern em en er es e s n", 4); kn_free(r); r = s;
+    s = kn_strip_suf(r, "en er e n s", 4); kn_free(r); r = s;
+    return r;
+}
+fn kn_stem_ru(w: *u8) -> *u8 {
+    var r = kn_strip_suf2_ru(w);
+    return r;
+}
+/// endings first, then the derivational suffixes (отмененные -> отмененн -> отмен)
+fn kn_strip_suf2_ru(w: *u8) -> *u8 {
+    var r = kn_strip_suf(w, "ются иями ями ами ого его ому ему ыми ими ией ться тся ить ать ять еть ей ой ий ый ая яя ое ее ые ие ах ях ов ев ом ем ам ям ию ью ия ья ет ют ут ит ят а я у ю ы и е о ь", 3);
+    let s2 = kn_strip_suf(r, "енн анн ённ ост ова ив", 3); kn_free(r); r = s2;
+    return r;
+}
+fn kn_stem_ar(w: *u8) -> *u8 {
+    var r = kn_strip_suf(w, "", 3);
+    // prefixes: and + the, with + the, for + the, the
+    let pre = kn_split("وال بال كال فال لل ال", ' ', true); var cut = 0;
+    for (i in 0..pre->len) { let p = kn_vec_str(pre, i); let L = strlen(p); if (L > cut && kn_starts(r, p) && kn_utf8_count(r + L) >= 3) { cut = L; } }
+    kn_vec_free_deep(pre);
+    if (cut > 0) { let t = kn_dup(r + cut); kn_free(r); r = t; }
+    let s = kn_strip_suf(r, "ات ون ين ان ها هم هن ة ه ي", 3); kn_free(r);
+    return s;
+}
+fn kn_stem_hi(w: *u8) -> *u8 {
+    return kn_strip_suf(w, "ियों ियां ाओं ाएं ों ें ीं ां ा ी े ो ु ू", 2);
+}
+/// the stem of a folded word; `lang` is the language of the text it came from (it decides for words in the Latin script)
+fn kn_stem_l(lang: int, w: *u8) -> *u8 {
+    let sc = kn_word_script(w);
+    if (sc == KS_CYR) { return kn_stem_ru(w); }
+    if (sc == KS_ARAB) { return kn_stem_ar(w); }
+    if (sc == KS_DEVA) { return kn_stem_hi(w); }
+    if (lang == KL_ES) { return kn_stem_es(w); }
+    if (lang == KL_DE) { return kn_stem_de(w); }
+    return kn_stem(w);
+}
+
+// ---------------------------------------------------------------- Chinese and Japanese: characters, not words
+var kn_cjk_stop: *KnVec;
+fn kn_cjk_is_stop(cp: int) -> bool {
+    if (kn_cjk_stop == null) {
+        kn_cjk_stop = kn_vec_new(); let s = "的了是在和有吗呢吧我你他她它们这那个与或也都就还会要么什怎のはがをにでともやかねよ"; var i = 0; var c = 0;
+        while (s[i] != 0) { i = i + kn_utf8_next(s, i, &c); kn_vec_push(kn_cjk_stop, c); }
+    }
+    for (i in 0..kn_cjk_stop->len) { if (kn_cjk_stop->p[i] == cp) { return true; } }
+    return false;
+}
+fn kn_cjk_term(out: *KnVec, cps: *int, a: int, n: int) {
+    let sb = kn_sb_new(); for (k in 0..n) { kn_sb_cp(sb, cps[a + k]); } kn_vec_push(out, kn_sb_take(sb) as int);
+}
+/// the index terms of a run of Chinese / Japanese text: it is cut at particles, then every pair of neighbouring characters is a term
+/// (a lone Han character is a term of its own).  "行李可以带多少公斤" -> 行李 李可 可以 以带 带多 多少 少公 公斤
+fn kn_cjk_terms(run: *u8, out: *KnVec) {
+    let n = strlen(run); let cps = kn_alloc((n + 1) * 8) as *int; var m = 0; var i = 0; var cp = 0;
+    while (run[i] != 0) { i = i + kn_utf8_next(run, i, &cp); cps[m] = cp; m++; }
+    var a = 0;
+    for (p in 0..m + 1) {
+        if (p == m || kn_cjk_is_stop(cps[p])) {
+            let len = p - a;
+            if (len == 1) { if (kn_cp_class(cps[a]) == KC_HAN) { kn_cjk_term(out, cps, a, 1); } }
+            else { for (q in a..p - 1) { kn_cjk_term(out, cps, q, 2); } }
+            a = p + 1;
+        }
+    }
+    kn_free(cps as *u8);
+}
+
+// ---------------------------------------------------------------- code points
+/// edit distance between two UTF-8 words in code points (limit + 1 when it is larger than `limit`)
+fn kn_editdist_cp(a: *u8, b: *u8, limit: int) -> int {
+    let n = kn_utf8_count(a); let m = kn_utf8_count(b);
+    if (n - m > limit || m - n > limit) { return limit + 1; }
+    if (n > 60 || m > 60) { return limit + 1; }
+    let x = kn_alloc((n + 1) * 8) as *int; let y = kn_alloc((m + 1) * 8) as *int;
+    var i = 0; var k = 0; var cp = 0;
+    while (a[i] != 0) { i = i + kn_utf8_next(a, i, &cp); x[k] = cp; k++; }
+    i = 0; k = 0; while (b[i] != 0) { i = i + kn_utf8_next(b, i, &cp); y[k] = cp; k++; }
+    var pp = kn_alloc((m + 1) * 8) as *int; var prev = kn_alloc((m + 1) * 8) as *int; var cur = kn_alloc((m + 1) * 8) as *int;
+    for (j in 0..m + 1) { prev[j] = j; }
+    for (p in 1..n + 1) {
+        cur[0] = p;
+        for (j in 1..m + 1) {
+            let c = x[p - 1] == y[j - 1] ? 0 : 1;
+            var v = prev[j - 1] + c; if (prev[j] + 1 < v) { v = prev[j] + 1; } if (cur[j - 1] + 1 < v) { v = cur[j - 1] + 1; }
+            if (p > 1 && j > 1 && x[p - 1] == y[j - 2] && x[p - 2] == y[j - 1]) { let tr = pp[j - 2] + 1; if (tr < v) { v = tr; } }     // a transposed pair is one edit
+            cur[j] = v;
+        }
+        let old = pp; pp = prev; prev = cur; cur = old;
+    }
+    let r = prev[m];
+    kn_free(x as *u8); kn_free(y as *u8); kn_free(prev as *u8); kn_free(cur as *u8); kn_free(pp as *u8);
+    return r > limit ? limit + 1 : r;
+}

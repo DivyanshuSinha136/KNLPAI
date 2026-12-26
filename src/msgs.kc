@@ -1,0 +1,34 @@
+// msgs.kc -- the built-in sentences of the dialogue manager in every language (used when a domain has no act for them).
+// Order: en es de hi zh ja ar ru.   Author: Divyanshu Sinha (MIT License)
+import "i18n.kc";
+
+const KM_DECLINED = 0;
+const KM_RESET = 1;
+const KM_CONFIRM_PREFIX = 2;
+const KM_CONFIRM_SUFFIX = 3;
+const KM_YESNO = 4;
+const KM_ASK_GENERIC = 5;
+const KM_NO_ANSWER = 6;
+const KM_NO_DOCS = 7;
+const KM_NOT_UNDERSTOOD = 8;
+const KM_FAILED = 9;
+const KM_SOURCE = 10;
+
+fn kn_msg_table(id: int) -> *u8 {
+    switch (id) {
+        case 0: return "Okay, I will not do that.|De acuerdo, no lo haré.|In Ordnung, das mache ich nicht.|ठीक है, मैं यह नहीं करूँगा।|好的，我不会这样做。|わかりました。実行しません。|حسنًا، لن أفعل ذلك.|Хорошо, я этого не сделаю.";
+        case 1: return "Okay, let's start over.|De acuerdo, empecemos de nuevo.|Okay, fangen wir von vorne an.|ठीक है, फिर से शुरू करते हैं।|好的，我们重新开始。|わかりました。最初からやり直しましょう。|حسنًا، لنبدأ من جديد.|Хорошо, начнём сначала.";
+        case 2: return "Please confirm: |Por favor, confirma: |Bitte bestätigen: |कृपया पुष्टि करें: |请确认：|確認してください：|يرجى التأكيد: |Подтвердите, пожалуйста: ";
+        case 3: return ". Shall I go ahead? (yes/no)|. ¿Continúo? (sí/no)|. Soll ich fortfahren? (ja/nein)|। क्या मैं आगे बढ़ूँ? (हाँ/नहीं)|。要继续吗？（是/否）|。実行してもよろしいですか？（はい/いいえ）|. هل أتابع؟ (نعم/لا)|. Продолжить? (да/нет)";
+        case 4: return "Please answer yes or no. |Responde sí o no, por favor. |Bitte antworte mit ja oder nein. |कृपया हाँ या नहीं में उत्तर दें। |请回答“是”或“否”。|「はい」か「いいえ」でお答えください。|يرجى الإجابة بنعم أو لا. |Ответьте «да» или «нет». ";
+        case 5: return "What is the %s?|Indícame: %s|Bitte nenne mir: %s|कृपया बताइए: %s|请告诉我：%s|%sを教えてください|يرجى تحديد: %s|Укажите: %s";
+        case 6: return "I could not find that in my documents.|No he encontrado eso en mis documentos.|Das habe ich in meinen Dokumenten nicht gefunden.|मुझे यह अपने दस्तावेज़ों में नहीं मिला।|我在文档中没有找到这个。|資料の中には見つかりませんでした。|لم أجد ذلك في مستنداتي.|Я не нашёл этого в своих документах.";
+        case 7: return "I have no documents to answer from.|No tengo documentos para responder.|Ich habe keine Dokumente, aus denen ich antworten könnte.|मेरे पास उत्तर देने के लिए कोई दस्तावेज़ नहीं है।|我没有可用于回答的文档。|回答に使える資料がありません。|ليس لدي مستندات للإجابة منها.|У меня нет документов для ответа.";
+        case 8: return "Sorry, I did not understand.|Lo siento, no he entendido.|Entschuldigung, das habe ich nicht verstanden.|क्षमा करें, मैं समझ नहीं पाया।|抱歉，我没有听懂。|すみません、よく分かりませんでした。|عذرًا، لم أفهم.|Извините, я не понял.";
+        case 9: return "Sorry, I could not do that: |Lo siento, no he podido hacerlo: |Entschuldigung, das hat nicht geklappt: |क्षमा करें, मैं यह नहीं कर सका: |抱歉，无法完成：|すみません、できませんでした：|عذرًا، لم أتمكن من ذلك: |Извините, не получилось: ";
+        case 10: return "(source: %s)|(fuente: %s)|(Quelle: %s)|(स्रोत: %s)|（来源：%s）|（出典：%s）|(المصدر: %s)|(источник: %s)";
+    }
+    return "";
+}
+/// the sentence `id` (KM_*) in the current language; free it with kn_free
+fn kn_msg(id: int) -> *u8 { return kn_nth(kn_msg_table(id), '|', kn_cur_lang); }

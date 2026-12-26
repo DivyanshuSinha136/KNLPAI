@@ -1,0 +1,251 @@
+// cal.kc -- calendar arithmetic and the verbalizers shared by NLU (resolving "next friday") and NLG (saying "Friday, March 5th"):
+// civil dates, weekday names, numbers as words, ordinals, times, durations, money, plurals, a/an and list joining.
+// Author: Divyanshu Sinha (MIT License)
+import "util.kc";
+import "uni.kc";
+
+// ---- civil calendar (proleptic Gregorian; day 0 = 1970-01-01, a Thursday)
+fn kn_days_from_civil(y0: int, m: int, d: int) -> int {
+    var y = y0; if (m <= 2) { y = y - 1; }
+    var era = y / 400; if (y < 0 && y % 400 != 0) { era = (y - 399) / 400; }
+    let yoe = y - era * 400;
+    var mp = m - 3; if (m <= 2) { mp = m + 9; }
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+/// out[0..3] = year, month, day
+fn kn_civil_from_days(z0: int, out: *int) {
+    let z = z0 + 719468;
+    var era = z / 146097; if (z < 0 && z % 146097 != 0) { era = (z - 146096) / 146097; }
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    var m = mp + 3; if (mp >= 10) { m = mp - 9; }
+    out[0] = y + (m <= 2 ? 1 : 0); out[1] = m; out[2] = d;
+}
+fn kn_weekday(days: int) -> int { var w = (days + 3) % 7; if (w < 0) { w = w + 7; } return w; }          // 0 = Monday .. 6 = Sunday
+fn kn_is_leap(y: int) -> bool { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+fn kn_days_in_month(y: int, m: int) -> int {
+    if (m == 2) { return kn_is_leap(y) ? 29 : 28; }
+    if (m == 4 || m == 6 || m == 9 || m == 11) { return 30; }
+    return 31;
+}
+fn kn_valid_date(y: int, m: int, d: int) -> bool { return m >= 1 && m <= 12 && d >= 1 && y >= 1 && d <= kn_days_in_month(y, m); }
+/// the day that is `k` months after `days` (the day of the month is clamped: Jan 31 + 1 month = Feb 28/29)
+fn kn_add_months(days: int, k: int) -> int {
+    var c: int[3]; kn_civil_from_days(days, &c[0]);
+    var mm = c[0] * 12 + (c[1] - 1) + k;
+    var y = mm / 12; var m = mm % 12; if (m < 0) { m = m + 12; y = y - 1; }
+    m = m + 1;
+    var d = c[2]; let dim = kn_days_in_month(y, m); if (d > dim) { d = dim; }
+    return kn_days_from_civil(y, m, d);
+}
+
+// ---- the reference date ("today") and the numeric date order, both configurable
+/// the language replies are worded in (KL_*); the dialogue sets it for every turn
+var kn_cur_lang: int;
+fn kn_set_lang(l: int) { kn_cur_lang = (l >= 0 && l < KL_COUNT) ? l : 0; }
+fn kn_get_lang() -> int { return kn_cur_lang; }
+var kn_today_set: int;
+var kn_today_days_v: int;
+var kn_date_dmy: int = 1;
+/// fix "today" (useful for tests and for servers that parse on behalf of other time zones)
+fn kn_set_today(y: int, m: int, d: int) { kn_today_set = 1; kn_today_days_v = kn_days_from_civil(y, m, d); }
+fn kn_clear_today() { kn_today_set = 0; }
+fn kn_today_days() -> int { if (kn_today_set != 0) { return kn_today_days_v; } return time() / 86400; }
+/// 1 (default): 13/12/2026 is day/month/year;  0: month/day/year
+fn kn_set_date_order(dmy: int) { kn_date_dmy = dmy; }
+
+fn kn_month_name(m: int) -> *u8 {
+    switch (m) { case 1: return "January"; case 2: return "February"; case 3: return "March"; case 4: return "April"; case 5: return "May"; case 6: return "June";
+        case 7: return "July"; case 8: return "August"; case 9: return "September"; case 10: return "October"; case 11: return "November"; case 12: return "December"; }
+    return "";
+}
+fn kn_weekday_name(w: int) -> *u8 {
+    switch (w) { case 0: return "Monday"; case 1: return "Tuesday"; case 2: return "Wednesday"; case 3: return "Thursday"; case 4: return "Friday"; case 5: return "Saturday"; case 6: return "Sunday"; }
+    return "";
+}
+
+// ---- numbers
+fn kn_itoa(v: int) -> *u8 { return itoa(v); }
+fn kn_fmt_num(x: float) -> *u8 {
+    if (x == floor(x) && x < 1000000000000000.0 && x > -1000000000000000.0) { return itoa(x as int); }
+    return sprintf("%g", x);
+}
+/// 1234567 -> "1,234,567"
+fn kn_with_commas_en(v: int) -> *u8 {
+    let sb = kn_sb_new(); var x = v;
+    if (x < 0) { kn_sb_c(sb, '-'); x = 0 - x; }
+    let d = itoa(x); let n = strlen(d);
+    for (i in 0..n) { if (i > 0 && (n - i) % 3 == 0) { kn_sb_c(sb, ','); } kn_sb_c(sb, d[i]); }
+    kn_free(d);
+    return kn_sb_take(sb);
+}
+fn kn_small_word(n: int) -> *u8 {
+    switch (n) {
+        case 0: return "zero"; case 1: return "one"; case 2: return "two"; case 3: return "three"; case 4: return "four"; case 5: return "five"; case 6: return "six";
+        case 7: return "seven"; case 8: return "eight"; case 9: return "nine"; case 10: return "ten"; case 11: return "eleven"; case 12: return "twelve";
+        case 13: return "thirteen"; case 14: return "fourteen"; case 15: return "fifteen"; case 16: return "sixteen"; case 17: return "seventeen"; case 18: return "eighteen"; case 19: return "nineteen";
+    }
+    return "";
+}
+fn kn_tens_word(n: int) -> *u8 {     // n = 2..9
+    switch (n) { case 2: return "twenty"; case 3: return "thirty"; case 4: return "forty"; case 5: return "fifty"; case 6: return "sixty"; case 7: return "seventy"; case 8: return "eighty"; case 9: return "ninety"; }
+    return "";
+}
+fn kn_words_below_1000(sb: *KnSb, n: int) {
+    var x = n;
+    if (x >= 100) { kn_sb_s(sb, kn_small_word(x / 100)); kn_sb_s(sb, " hundred"); x = x % 100; if (x > 0) { kn_sb_c(sb, ' '); } }
+    if (x >= 20) { kn_sb_s(sb, kn_tens_word(x / 10)); if (x % 10 > 0) { kn_sb_c(sb, '-'); kn_sb_s(sb, kn_small_word(x % 10)); } }
+    else if (x > 0 || n == 0) { kn_sb_s(sb, kn_small_word(x)); }
+}
+fn kn_scale_name(i: int) -> *u8 { switch (i) { case 0: return "trillion"; case 1: return "billion"; case 2: return "million"; case 3: return "thousand"; } return ""; }
+fn kn_ord_unit(n: int) -> *u8 {
+    switch (n) { case 1: return "first"; case 2: return "second"; case 3: return "third"; case 4: return "fourth"; case 5: return "fifth"; case 6: return "sixth"; case 7: return "seventh"; case 8: return "eighth"; case 9: return "ninth";
+        case 10: return "tenth"; case 11: return "eleventh"; case 12: return "twelfth"; case 13: return "thirteenth"; case 14: return "fourteenth"; case 15: return "fifteenth"; case 16: return "sixteenth";
+        case 17: return "seventeenth"; case 18: return "eighteenth"; case 19: return "nineteenth"; }
+    return "";
+}
+fn kn_ord_tens(n: int) -> *u8 {
+    switch (n) { case 2: return "twentieth"; case 3: return "thirtieth"; case 4: return "fortieth"; case 5: return "fiftieth"; case 6: return "sixtieth"; case 7: return "seventieth"; case 8: return "eightieth"; case 9: return "ninetieth"; }
+    return "";
+}
+/// 123 -> "one hundred twenty-three" (Western scale words up to trillions)
+fn kn_num_to_words_en(v: int) -> *u8 {
+    let sb = kn_sb_new(); var x = v;
+    if (x == 0) { kn_sb_s(sb, "zero"); return kn_sb_take(sb); }
+    if (x < 0) { kn_sb_s(sb, "minus "); x = 0 - x; }
+    var scales: int[5] = [1000000000000, 1000000000, 1000000, 1000, 1];
+    var first = true;
+    for (i in 0..5) {
+        let q = x / scales[i];
+        if (q > 0) {
+            if (!first) { kn_sb_c(sb, ' '); }
+            kn_words_below_1000(sb, q % 1000 == 0 && q > 0 ? 1000 : q);
+            first = false;
+            if (i < 4) { kn_sb_c(sb, ' '); kn_sb_s(sb, kn_scale_name(i)); }
+            x = x - q * scales[i];
+        }
+    }
+    return kn_sb_take(sb);
+}
+fn kn_ordinal_suffix(n: int) -> *u8 {
+    let m100 = n % 100;
+    if (m100 >= 11 && m100 <= 13) { return "th"; }
+    switch (n % 10) { case 1: return "st"; case 2: return "nd"; case 3: return "rd"; }
+    return "th";
+}
+/// 21 -> "21st"
+fn kn_ordinal_en(n: int) -> *u8 { let a = itoa(n); let r = kn_cat(a, kn_ordinal_suffix(n)); kn_free(a); return r; }
+/// 21 -> "twenty-first" (below 100; larger numbers fall back to "123rd")
+fn kn_ordinal_words_en(n: int) -> *u8 {
+    if (n < 1 || n > 99) { return kn_ordinal_en(n); }
+    if (n < 20) { return kn_dup(kn_ord_unit(n)); }
+    if (n % 10 == 0) { return kn_dup(kn_ord_tens(n / 10)); }
+    let sb = kn_sb_new(); kn_sb_s(sb, kn_tens_word(n / 10)); kn_sb_c(sb, '-'); kn_sb_s(sb, kn_ord_unit(n % 10));
+    return kn_sb_take(sb);
+}
+
+// ---- dates, times, durations and money as they are said.  The input is the normalized form the NLU produces.
+/// "2027-03-05" -> style 0 "March 5th" (the year only when it is not this year), 1 "Friday, March 5th", 2 "Friday, March 5th, 2027", 3 "5 March 2027", 4 "5th March"
+fn kn_say_date_en(iso: *u8, style: int) -> *u8 {
+    if (strlen(iso) < 10 || iso[4] != '-' || iso[7] != '-') { return kn_dup(iso); }
+    let y = kn_atoin(iso, 4); let m = kn_atoin(iso + 5, 2); let d = kn_atoin(iso + 8, 2);
+    if (!kn_valid_date(y, m, d)) { return kn_dup(iso); }
+    let days = kn_days_from_civil(y, m, d);
+    var t: int[3]; kn_civil_from_days(kn_today_days(), &t[0]);
+    let sb = kn_sb_new();
+    let dd = days - kn_today_days();
+    if (style == 1 || style == 2) { kn_sb_s(sb, kn_weekday_name(kn_weekday(days))); kn_sb_s(sb, ", "); }
+    if (style == 3) { kn_sb_i(sb, d); kn_sb_c(sb, ' '); kn_sb_s(sb, kn_month_name(m)); kn_sb_c(sb, ' '); kn_sb_i(sb, y); return kn_sb_take(sb); }
+    if (style == 4) { kn_sb_take_s(sb, kn_ordinal_en(d)); kn_sb_c(sb, ' '); kn_sb_s(sb, kn_month_name(m)); if (y != t[0]) { kn_sb_c(sb, ' '); kn_sb_i(sb, y); } return kn_sb_take(sb); }
+    kn_sb_s(sb, kn_month_name(m)); kn_sb_c(sb, ' '); kn_sb_take_s(sb, kn_ordinal_en(d));
+    if (style == 2 || y != t[0]) { kn_sb_s(sb, ", "); kn_sb_i(sb, y); }
+    if (dd < -400) { }
+    return kn_sb_take(sb);
+}
+/// "17:30" -> "5:30 PM", "17:00" -> "5 PM", "12:00" -> "noon", "00:00" -> "midnight"; style 1 keeps the 24-hour clock ("17:30")
+fn kn_say_time_en(hhmm: *u8, style: int) -> *u8 {
+    if (strlen(hhmm) < 5 || hhmm[2] != ':') { return kn_dup(hhmm); }
+    let h = kn_atoin(hhmm, 2); let mi = kn_atoin(hhmm + 3, 2);
+    if (style == 1) { return kn_dupn(hhmm, 5); }
+    if (mi == 0 && h == 12) { return kn_dup("noon"); }
+    if (mi == 0 && h == 0) { return kn_dup("midnight"); }
+    var h12 = h % 12; if (h12 == 0) { h12 = 12; }
+    let sb = kn_sb_new(); kn_sb_i(sb, h12);
+    if (mi != 0) { kn_sb_c(sb, ':'); kn_sb_i2(sb, mi); }
+    kn_sb_s(sb, h < 12 ? " AM" : " PM");
+    return kn_sb_take(sb);
+}
+/// "PT2H30M" -> "2 hours 30 minutes", "P3D" -> "3 days", "P1W" -> "1 week"
+fn kn_say_duration_en(iso: *u8) -> *u8 {
+    if (iso[0] != 'P') { return kn_dup(iso); }
+    let sb = kn_sb_new(); var inT = false; var num = 0; var have = false; var first = true;
+    var i = 1;
+    while (iso[i] != 0) {
+        let c = iso[i] as int;
+        if (c == 'T') { inT = true; }
+        else if (kn_isdig(c)) { num = num * 10 + (c - '0'); have = true; }
+        else if (have) {
+            var unit = "";
+            if (c == 'Y') { unit = "year"; } else if (c == 'M' && !inT) { unit = "month"; } else if (c == 'W') { unit = "week"; } else if (c == 'D') { unit = "day"; }
+            else if (c == 'H') { unit = "hour"; } else if (c == 'M') { unit = "minute"; } else if (c == 'S') { unit = "second"; }
+            if (!first) { kn_sb_c(sb, ' '); }
+            kn_sb_i(sb, num); kn_sb_c(sb, ' '); kn_sb_s(sb, unit); if (num != 1) { kn_sb_c(sb, 's'); }
+            first = false; num = 0; have = false;
+        }
+        i++;
+    }
+    return kn_sb_take(sb);
+}
+/// "1200 USD" -> "$1,200", "500 INR" -> "₹500", "20.5 EUR" -> "€20.50", an unknown code -> "20 XYZ"
+fn kn_say_money_en(val: *u8) -> *u8 {
+    let sp = kn_index(val, ' ');
+    if (sp < 0) { return kn_dup(val); }
+    let code = val + sp + 1;
+    var sym = ""; var after = false;
+    if (kn_eq(code, "USD")) { sym = "$"; } else if (kn_eq(code, "EUR")) { sym = "€"; } else if (kn_eq(code, "GBP")) { sym = "£"; }
+    else if (kn_eq(code, "INR")) { sym = "₹"; } else if (kn_eq(code, "JPY")) { sym = "¥"; } else { after = true; }
+    var dot = -1; for (i in 0..sp) { if (val[i] == '.') { dot = i; break; } }
+    let sb = kn_sb_new();
+    if (!after) { kn_sb_s(sb, sym); }
+    kn_sb_take_s(sb, kn_with_commas_en(kn_atoin(val, dot < 0 ? sp : dot)));
+    if (dot >= 0) { kn_sb_c(sb, '.'); let fl = sp - dot - 1; kn_sb_n(sb, val + dot + 1, fl); if (fl == 1) { kn_sb_c(sb, '0'); } }
+    if (after) { kn_sb_c(sb, ' '); kn_sb_s(sb, code); }
+    return kn_sb_take(sb);
+}
+
+// ---- small English helpers
+fn kn_plural_en(w: *u8) -> *u8 {
+    let n = strlen(w);
+    if (n == 0) { return kn_dup(w); }
+    if (kn_eq(w, "person")) { return kn_dup("people"); }
+    if (kn_eq(w, "child")) { return kn_dup("children"); }
+    if (kn_eq(w, "man")) { return kn_dup("men"); }
+    if (kn_eq(w, "woman")) { return kn_dup("women"); }
+    let c = w[n - 1] as int; let p = n >= 2 ? w[n - 2] as int : 0;
+    if (c == 'y' && !kn_is_vowel(p)) { let r = kn_dupn(w, n - 1); let q = kn_cat(r, "ies"); kn_free(r); return q; }
+    if (c == 's' || c == 'x' || c == 'z' || (c == 'h' && (p == 'c' || p == 's')) || (c == 'o' && !kn_is_vowel(p) && n > 2 && false)) { return kn_cat(w, "es"); }
+    return kn_cat(w, "s");
+}
+/// "a" or "an" for the word that follows
+fn kn_a_an(w: *u8) -> *u8 {
+    let c = kn_lc(w[0]);
+    if (kn_starts(w, "hour") || kn_starts(w, "honest") || kn_starts(w, "honor")) { return "an"; }
+    if (kn_starts(w, "uni") || kn_starts(w, "use") || kn_starts(w, "one") || kn_starts(w, "eu")) { return "a"; }
+    if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') { return "an"; }
+    return "a";
+}
+/// ["a", "b", "c"] -> "a, b, and c" (conj "and"/"or"); two items -> "a and b"
+fn kn_join_list_en(items: *KnVec, conj: *u8) -> *u8 {
+    let sb = kn_sb_new(); let n = items->len;
+    for (i in 0..n) {
+        if (i > 0) { if (n == 2) { kn_sb_c(sb, ' '); } else { kn_sb_s(sb, ", "); } if (i == n - 1) { kn_sb_s(sb, conj); kn_sb_c(sb, ' '); } }
+        kn_sb_s(sb, kn_vec_str(items, i));
+    }
+    return kn_sb_take(sb);
+}

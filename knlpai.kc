@@ -1,0 +1,18 @@
+// knlpai -- natural language understanding and generation for KingCobra.   Author: Divyanshu Sinha (MIT License)
+//
+//   import "knlpai.kc";
+//   let dom = kn_domain_load("travel.knl");                // intents, slots, entities, templates (see docs/KNLPAI.md)
+//   let ai  = kn_ai_train(dom, kn_train_opts());           // trains in well under a second for a small domain
+//   let f   = kn_ai_parse(ai, "book 2 tickets to goa from pune next friday");    // NLU: text -> slots
+//   let say = kn_ai_say(ai, "book_flight", kn_vals_from_frame(f));               // NLG: slots -> text
+//   kn_ai_register(ai, "book_flight", &handler as int);   // function mapping: the intent calls handler(args), the args are slots
+//   kn_ai_load_kb(ai, "policy.kb");                       // RAG: questions are answered from documents, with their source
+//
+// NLU converts text into slots: an intent classifier, a BIO slot tagger, and entity extractors that normalize numbers, dates, times,
+// money, durations, e-mails, URLs, phone numbers and the domain's own entity types.  NLG converts slots into text: a template engine
+// and a learned generator.  Batches of utterances can be scored on a GPU through KGPU (build with -DKN_NO_GPU=1 to leave KGPU out).
+import "src/model.kc";
+import "src/lint.kc";
+import "src/evalx.kc";
+
+var KNLPAI_VERSION: *u8 = "1.2.0";

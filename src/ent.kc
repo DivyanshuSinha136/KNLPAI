@@ -1,0 +1,824 @@
+// ent.kc -- entity extraction.  Numbers ("twenty five", "1,200", "2.5 lakh", "3k"), ordinals, money, percentages, durations, times
+// ("5pm", "half past six", "17:30"), dates ("tomorrow", "next friday", "5th of march", "13/12/2026", "in 3 weeks"), e-mails, URLs,
+// phone numbers, and the values of the domain's own entity types (a gazetteer with synonyms and fuzzy matching).
+// Every extractor returns candidates; kn_resolve picks a non-overlapping set.   Author: Divyanshu Sinha (MIT License)
+import "tok.kc";
+import "cal.kc";
+import "lex.kc";
+
+const KN_E_TEXT = 0;
+const KN_E_NUMBER = 1;
+const KN_E_ORDINAL = 2;
+const KN_E_MONEY = 3;
+const KN_E_PERCENT = 4;
+const KN_E_TIME = 5;
+const KN_E_DATE = 6;
+const KN_E_DURATION = 7;
+const KN_E_EMAIL = 8;
+const KN_E_URL = 9;
+const KN_E_PHONE = 10;
+const KN_E_CUSTOM = 11;        // domain entity type k has the kind 11 + k
+
+/// an entity candidate: tokens [lo, hi), bytes [start, end) of the text, the normalized value, a number when it has one, a confidence
+struct KnEnt { kind: int, lo: int, hi: int, start: int, end: int, val: *u8, num: float, score: float }
+
+fn kn_kind_name(k: int) -> *u8 {
+    switch (k) { case 0: return "text"; case 1: return "number"; case 2: return "ordinal"; case 3: return "money"; case 4: return "percent"; case 5: return "time"; case 6: return "date";
+        case 7: return "duration"; case 8: return "email"; case 9: return "url"; case 10: return "phone"; }
+    return "entity";
+}
+fn kn_kind_by_name(s: *u8) -> int {
+    for (k in 0..11) { if (kn_eq(kn_kind_name(k), s)) { return k; } }
+    return -1;
+}
+fn kn_ent_make(t: *KnToks, kind: int, lo: int, hi: int, val: *u8, num: float, score: float) -> *KnEnt {
+    let e = kn_alloc(sizeof(KnEnt)) as *KnEnt;
+    e->kind = kind; e->lo = lo; e->hi = hi; e->start = t->lo[lo]; e->end = t->hi[hi - 1]; e->val = val; e->num = num; e->score = score;
+    return e;
+}
+fn kn_ent_free(e: *KnEnt) { if (e == null) { return; } kn_free(e->val); kn_free(e as *u8); }
+fn kn_ents_free(v: *KnVec) { if (v == null) { return; } for (i in 0..v->len) { kn_ent_free(v->p[i] as *KnEnt); } kn_vec_free(v); }
+fn kn_ent_at(v: *KnVec, i: int) -> *KnEnt { return v->p[i] as *KnEnt; }
+
+// ======================================================================= concepts of the tokens
+/// fill the concept cache of a token list: for each token its primary concept (with the language that matched it) and the set of its kinds
+fn kn_toks_con(t: *KnToks) {
+    if (t->con != null) { return; }
+    kn_lex_init();
+    t->con = kn_alloc((t->n + 1) * 8) as *int; t->cmask = kn_alloc((t->n + 1) * 8) as *int;
+    for (i in 0..t->n) {
+        let w = kn_tok(t, i); var eff = t->lang; var p = kn_lex_primary(eff, w); var mask = 0; var waw = 0;
+        if (p == 0 && eff >= KL_HI && w[0] < 128 && w[0] != 0) { p = kn_lex_primary(KL_EN, w); if (p != 0) { eff = KL_EN; } }
+        if (p != 0) { mask = kn_lex_mask(eff, w); }
+        if (p == 0) { let cp = kn_lex_compound(eff, w); if (cp != 0) { p = cp; mask = 1 << kn_con_kind(cp); } }
+        if (p == 0 && t->lang == KL_AR && (w[0] & 0xFF) == 0xD9 && (w[1] & 0xFF) == 0x88 && strlen(w) > 4) {      // the clitic و ("and") written onto the next word
+            let q = kn_lex_primary(KL_AR, w + 2); let k = kn_con_kind(q);
+            if (q != 0 && (k == C_NUM || k == C_TENS || k == C_HUNDS || k == C_SCALE || k == C_HALF || k == C_QUARTER || k == C_UNIT || k == C_NUMUNIT || k == C_HOURORD)) { p = q; mask = kn_lex_mask(KL_AR, w + 2); waw = 1; eff = KL_AR; }
+        }
+        t->con[i] = p | (eff << 52) | (waw << 56); t->cmask[i] = mask;
+    }
+}
+/// the concept of the given kind at token i (0 when the token has none of that kind)
+fn kn_tk(t: *KnToks, i: int, kind: int) -> int {
+    if (i < 0 || i >= t->n) { return 0; }
+    kn_toks_con(t);
+    if (((t->cmask[i] >> kind) & 1) == 0) { return 0; }
+    let p = t->con[i];
+    if (kn_con_kind(p) == kind) { return p; }
+    return kn_lex_find((p >> 52) & 15, kn_tok(t, i), kind);
+}
+fn kn_isk(t: *KnToks, i: int, kind: int) -> bool { return kn_tk(t, i, kind) != 0; }
+fn kn_kv(t: *KnToks, i: int, kind: int) -> int { return kn_con_val(kn_tk(t, i, kind)); }
+fn kn_waw(t: *KnToks, i: int) -> bool { if (i < 0 || i >= t->n) { return false; } kn_toks_con(t); return ((t->con[i] >> 56) & 1) != 0; }
+fn kn_is_wordtok(t: *KnToks, i: int) -> bool { return i >= 0 && i < t->n && t->kind[i] == KN_T_WORD; }
+
+// ======================================================================= numbers
+fn kn_isnumw(t: *KnToks, i: int) -> bool { return kn_isk(t, i, C_NUM) || kn_isk(t, i, C_TENS) || kn_isk(t, i, C_HUNDS) || kn_isk(t, i, C_SCALE) || kn_isk(t, i, C_DOZEN); }
+fn kn_isnumcore(t: *KnToks, i: int) -> bool { return kn_isk(t, i, C_NUM) || kn_isk(t, i, C_TENS) || kn_isk(t, i, C_HUNDS); }
+
+/// a run of number words (Western grouping: twenty five, one hundred and five, two thousand twenty six, treinta y cinco, خمسة وعشرون) starting at token i
+fn kn_parse_numwords(t: *KnToks, i: int, val: *float) -> int {
+    var total = 0.0; var h = 0; var b = 0; var stage = 0; var j = i; var any = false; var rev = 0;
+    if (kn_isk(t, j, C_ART) && !kn_isk(t, j, C_NUM)) {                  // "a hundred", "a dozen"; "a" alone is not a number
+        if (kn_isk(t, j + 1, C_SCALE) || kn_isk(t, j + 1, C_DOZEN)) { b = 1; stage = 2; any = true; j++; } else { return i; }
+    }
+    while (j < t->n && kn_is_wordtok(t, j)) {
+        // a joiner: "hundred AND five", "treinta Y cinco", Arabic "خمسة و عشرون" (units first)
+        if (kn_isk(t, j, C_AND) && !kn_isnumw(t, j)) {
+            let nxt = j + 1;
+            if (any && (h > 0 || total > 0.0) && kn_isnumcore(t, nxt)) { j++; continue; }
+            if (stage == 1 && kn_isk(t, nxt, C_NUM) && kn_kv(t, nxt, C_NUM) > 0 && kn_kv(t, nxt, C_NUM) < 10) { j++; continue; }
+            break;
+        }
+        var waw_ok = true;
+        if (kn_waw(t, j)) {                                               // "وعشرون": the token carries its own "and"
+            waw_ok = false;
+            if (stage == 2 && b > 0 && b < 10 && kn_isk(t, j, C_TENS)) { rev = b; b = 0; stage = 0; waw_ok = true; }
+            else if (any && (h > 0 || total > 0.0) && kn_isnumcore(t, j)) { waw_ok = true; }
+            else if (stage == 1 && kn_isk(t, j, C_NUM) && kn_kv(t, j, C_NUM) > 0 && kn_kv(t, j, C_NUM) < 10) { waw_ok = true; }
+            if (!waw_ok) { break; }
+        }
+        if (kn_isk(t, j, C_NUM)) {
+            let v = kn_kv(t, j, C_NUM);
+            if (v >= 20) { if (stage == 0) { b = v; stage = 2; } else { break; } }
+            else if (stage == 0) { b = v; stage = 2; }
+            else if (stage == 1 && v > 0 && v < 10) { b = b + v; stage = 2; }
+            else { break; }
+        } else if (kn_isk(t, j, C_TENS)) {
+            if (stage == 0) { b = kn_kv(t, j, C_TENS) + rev; rev = 0; stage = rev == 0 ? 1 : 2; if (b % 10 != 0) { stage = 2; } } else { break; }
+        } else if (kn_isk(t, j, C_HUNDS)) {
+            if (h == 0 && b == 0) { h = kn_kv(t, j, C_HUNDS); stage = 0; } else { break; }
+        } else if (kn_isk(t, j, C_SCALE)) {
+            let sc = kn_kv(t, j, C_SCALE);
+            if (sc == 100) { if (h == 0 && (b > 0 || !any)) { h = (b > 0 ? b : 1) * 100; b = 0; stage = 0; } else { break; } }
+            else if (sc > 100) { let g = h + b; if (g == 0 && !any) { break; } total = total + (g == 0 ? 1 : g) as float * sc as float; h = 0; b = 0; stage = 0; }
+            else { break; }
+        } else if (kn_isk(t, j, C_DOZEN)) {
+            total = total + (b == 0 ? 1 : b) as float * 12.0 + h as float; h = 0; b = 0; stage = 0;
+        } else { break; }
+        any = true; j++;
+    }
+    if (!any) { return i; }
+    total = total + (h + b) as float;
+    *val = total;
+    return j;
+}
+/// Chinese and Japanese numerals: 二十五 = 25, 一万二千 = 12000, 二〇二六 = 2026; digits and 万/千/億 mix (3万)
+fn kn_parse_cjk_num(t: *KnToks, i: int, val: *float) -> int {
+    var total = 0.0; var section = 0.0; var cur = -1.0; var j = i; var any = false; var prev_digit = false;
+    while (j < t->n) {
+        if (kn_isk(t, j, C_NUM) && kn_kv(t, j, C_NUM) < 10) {
+            let v = kn_kv(t, j, C_NUM) as float;
+            if (prev_digit && cur >= 0.0) { cur = cur * 10.0 + v; } else { cur = v; }
+            prev_digit = true;
+        } else if (t->kind[j] == KN_T_NUM && cur < 0.0) {
+            var ok = 0; let dv = kn_parse_numtok(kn_tok(t, j), &ok); if (ok == 0) { break; } cur = dv; prev_digit = false;
+        } else if (kn_isk(t, j, C_SCALE)) {
+            let sc = kn_kv(t, j, C_SCALE) as float;
+            if (sc < 10000.0) { section = section + (cur < 0.0 ? 1.0 : cur) * sc; cur = -1.0; }
+            else { let part = section + (cur < 0.0 ? 0.0 : cur); total = total + (part == 0.0 ? 1.0 : part) * sc; section = 0.0; cur = -1.0; }
+            prev_digit = false;
+        } else { break; }
+        any = true; j++;
+    }
+    if (!any) { return i; }
+    *val = total + section + (cur < 0.0 ? 0.0 : cur);
+    return j;
+}
+
+/// the value of a plain numeric token such as "1,200.50", "3.5", "-4"; ok = 0 for dates, times and other things
+fn kn_parse_numtok(s: *u8, ok: *int) -> float {
+    *ok = 0;
+    var i = 0; var neg = false;
+    if (s[0] == '-') { neg = true; i = 1; }
+    if (!kn_isdig(s[i]) && s[i] != '.') { return 0.0; }
+    var commas = 0; var dots = 0; var n = 0;
+    var j = i; while (s[j] != 0) { if (s[j] == ',') { commas++; } else if (s[j] == '.') { dots++; } else if (!kn_isdig(s[j])) { return 0.0; } j++; }
+    if (dots > 1) { return 0.0; }
+    if (commas > 0) {                       // thousands separators must group in threes (or twos, Indian style): 1,200  12,34,567
+        if (dots > 0 && kn_index(s, ',') > kn_index(s, '.')) { return 0.0; }
+        let dp = kn_index(s, '.'); let endint = dp >= 0 ? dp : strlen(s);
+        var last = endint - 1; var group = 0;
+        while (last >= i) { if (s[last] == ',') { if (group != 3 && group != 2) { return 0.0; } group = 0; } else { group++; } last--; }
+    }
+    let sb = kn_sb_new();
+    for (c in i..strlen(s)) { if (s[c] != ',') { kn_sb_c(sb, s[c]); } }
+    let v = atof(sb->p); n = sb->len; kn_free(sb->p); kn_free(sb as *u8);
+    *ok = n > 0 ? 1 : 0;
+    return neg ? 0.0 - v : v;
+}
+
+/// the number candidates; at[i] = the one that starts at token i.  Merges "2" + "thousand", "2.5" + "lakh", "3" + "k", "3" + 万.
+fn kn_scan_numbers(t: *KnToks, all: *KnVec, at: *int) {
+    var i = 0; let cjk = t->lang == KL_ZH || t->lang == KL_JA;
+    while (i < t->n) {
+        let w = kn_tok(t, i);
+        if (t->kind[i] == KN_T_NUM) {
+            var ok = 0; var v = kn_parse_numtok(w, &ok);
+            if (ok != 0) {
+                var j = i + 1;
+                if (j < t->n && t->kind[j] == KN_T_WORD) {
+                    let sc = kn_kv(t, j, C_SCALE); let nx = kn_tok(t, j);
+                    if (sc >= 1000) { v = v * sc as float; j++; }
+                    else if (kn_eq(nx, "k") && t->lo[j] == t->hi[i]) { v = v * 1000.0; j++; }
+                    else if (sc == 100 && v < 100.0) { v = v * 100.0; j++; }
+                }
+                let e = kn_ent_make(t, KN_E_NUMBER, i, j, kn_fmt_num(v), v, 0.95); kn_vec_push(all, e as int); at[i] = e as int; i = j; continue;
+            }
+        } else if (kn_is_wordtok(t, i)) {
+            var v = 0.0; var j = i; var sc = 0.9;
+            if (cjk && (kn_isk(t, i, C_NUM) || kn_isk(t, i, C_SCALE))) { j = kn_parse_cjk_num(t, i, &v); if (j == i + 1 && kn_isk(t, i, C_NUM)) { sc = 0.5; } }
+            else if (kn_isnumw(t, i) || kn_isk(t, i, C_ART)) { j = kn_parse_numwords(t, i, &v); }
+            if (j > i) { let e = kn_ent_make(t, KN_E_NUMBER, i, j, kn_fmt_num(v), v, sc); kn_vec_push(all, e as int); at[i] = e as int; i = j; continue; }
+        }
+        i++;
+    }
+}
+fn kn_numat(at: *int, i: int, n: int) -> *KnEnt { if (i < 0 || i >= n) { return null; } return at[i] as *KnEnt; }
+
+fn kn_scan_ordinals(t: *KnToks, all: *KnVec) {
+    var i = 0;
+    while (i < t->n) {
+        if (t->kind[i] == KN_T_NUM && kn_isk(t, i + 1, C_ORDSUF) && t->lo[i + 1] == t->hi[i]) {
+            var ok = 0; let v = kn_parse_numtok(kn_tok(t, i), &ok);
+            if (ok != 0 && v == floor(v) && v >= 0.0) { kn_vec_push(all, kn_ent_make(t, KN_E_ORDINAL, i, i + 2, kn_fmt_num(v), v, 0.95) as int); i = i + 2; continue; }
+        }
+        if (kn_is_wordtok(t, i)) {
+            if (kn_isk(t, i, C_TENS) && kn_isk(t, i + 1, C_ORD) && kn_kv(t, i + 1, C_ORD) > 0 && kn_kv(t, i + 1, C_ORD) < 10) {
+                let v = kn_kv(t, i, C_TENS) + kn_kv(t, i + 1, C_ORD);
+                kn_vec_push(all, kn_ent_make(t, KN_E_ORDINAL, i, i + 2, itoa(v), v as float, 0.9) as int); i = i + 2; continue;
+            }
+            if (kn_isk(t, i, C_ORD)) { let v = kn_kv(t, i, C_ORD); kn_vec_push(all, kn_ent_make(t, KN_E_ORDINAL, i, i + 1, itoa(v), v as float, 0.85) as int); i++; continue; }
+        }
+        i++;
+    }
+}
+
+// ======================================================================= money and percent
+fn kn_cur_code(id: int) -> *u8 {
+    switch (id) { case 1: return "USD"; case 2: return "EUR"; case 3: return "GBP"; case 4: return "INR"; case 5: return "JPY"; case 6: return "CNY"; case 7: return "RUB"; case 8: return "SAR"; case 9: return "AED"; }
+    return "";
+}
+/// a currency that may stand before the amount: a symbol or a three-letter code
+fn kn_cur_prefix_ok(t: *KnToks, i: int) -> bool { let w = kn_tok(t, i); return t->kind[i] == KN_T_SYM || strlen(w) == 3 || kn_eq(w, "rs"); }
+fn kn_scan_money(t: *KnToks, all: *KnVec, at: *int) {
+    for (i in 0..t->n) {
+        let cu = kn_tk(t, i, C_CUR);
+        if (cu == 0) { continue; }
+        let code = kn_cur_code(kn_con_val(cu));
+        // prefix:  $ 20 | rs. 500 | usd 20
+        var j = i + 1; if (j < t->n && kn_eq(kn_tok(t, j), ".") && kn_eq(kn_tok(t, i), "rs")) { j++; }
+        let nb = kn_numat(at, j, t->n);
+        if (nb != null && kn_cur_prefix_ok(t, i)) {
+            let v = kn_sb_new(); kn_sb_s(v, nb->val); kn_sb_c(v, ' '); kn_sb_s(v, code);
+            kn_vec_push(all, kn_ent_make(t, KN_E_MONEY, i, nb->hi, kn_sb_take(v), nb->num, 0.95) as int);
+        }
+        // suffix:  20 dollars | 500 rupees | 300元
+        if (i > 0 && t->kind[i] != KN_T_SYM) {
+            var nbe: *KnEnt = null;
+            for (back in 0..4) { let s = i - 1 - back; if (s < 0) { break; } let c = kn_numat(at, s, t->n); if (c != null && c->hi == i) { nbe = c; break; } }
+            if (nbe != null) {
+                let v = kn_sb_new(); kn_sb_s(v, nbe->val); kn_sb_c(v, ' '); kn_sb_s(v, code);
+                kn_vec_push(all, kn_ent_make(t, KN_E_MONEY, nbe->lo, i + 1, kn_sb_take(v), nbe->num, 0.95) as int);
+            }
+        }
+    }
+}
+fn kn_scan_percent(t: *KnToks, all: *KnVec, at: *int) {
+    for (i in 0..t->n) {
+        let nb = kn_numat(at, i, t->n);
+        if (nb != null) {
+            let j = nb->hi;
+            if (kn_isk(t, j, C_PCT)) { kn_vec_push(all, kn_ent_make(t, KN_E_PERCENT, nb->lo, j + 1, kn_cat(nb->val, "%"), nb->num, 0.95) as int); continue; }
+            if (j + 1 < t->n && ((kn_eq(kn_tok(t, j), "per") && kn_eq(kn_tok(t, j + 1), "cent")) || (kn_eq(kn_tok(t, j), "por") && kn_eq(kn_tok(t, j + 1), "ciento")))) { kn_vec_push(all, kn_ent_make(t, KN_E_PERCENT, nb->lo, j + 2, kn_cat(nb->val, "%"), nb->num, 0.95) as int); continue; }
+        }
+        if (kn_isk(t, i, C_PCTPRE)) {                      // 百分之十五
+            let nb2 = kn_numat(at, i + 1, t->n);
+            if (nb2 != null) { kn_vec_push(all, kn_ent_make(t, KN_E_PERCENT, i, nb2->hi, kn_cat(nb2->val, "%"), nb2->num, 0.95) as int); }
+        }
+    }
+}
+
+// ======================================================================= durations
+fn kn_iso_duration(secs0: int) -> *u8 {
+    var secs = secs0; let sb = kn_sb_new(); kn_sb_c(sb, 'P');
+    let y = secs / 31536000; secs = secs % 31536000;
+    let mo = secs / 2592000; secs = secs % 2592000;
+    let w = secs / 604800; secs = secs % 604800;
+    let d = secs / 86400; secs = secs % 86400;
+    let h = secs / 3600; secs = secs % 3600; let mi = secs / 60; let s = secs % 60;
+    if (y > 0) { kn_sb_i(sb, y); kn_sb_c(sb, 'Y'); }
+    if (mo > 0) { kn_sb_i(sb, mo); kn_sb_c(sb, 'M'); }
+    if (w > 0) { kn_sb_i(sb, w); kn_sb_c(sb, 'W'); }
+    if (d > 0) { kn_sb_i(sb, d); kn_sb_c(sb, 'D'); }
+    if (h > 0 || mi > 0 || s > 0) { kn_sb_c(sb, 'T'); if (h > 0) { kn_sb_i(sb, h); kn_sb_c(sb, 'H'); } if (mi > 0) { kn_sb_i(sb, mi); kn_sb_c(sb, 'M'); } if (s > 0) { kn_sb_i(sb, s); kn_sb_c(sb, 'S'); } }
+    return kn_sb_take(sb);
+}
+/// one "N unit" piece starting at token i: returns the end token and the seconds, or i
+fn kn_duration_piece(t: *KnToks, at: *int, i: int, secs: *float) -> int {
+    let n = t->n;
+    if (kn_isk(t, i, C_DURFIX)) { *secs = kn_kv(t, i, C_DURFIX) as float; return i + 1; }
+    if (kn_isk(t, i, C_NUMUNIT)) { let v = kn_kv(t, i, C_NUMUNIT); *secs = (v / 100000000) as float * (v % 100000000) as float; return i + 1; }
+    let nb = kn_numat(at, i, n);
+    if (nb != null && nb->hi < n) {
+        var j = nb->hi; if (kn_isk(t, j, C_FILLER) && kn_isk(t, j + 1, C_UNIT)) { j++; }
+        let u = kn_tk(t, j, C_UNIT);
+        if (u != 0 && !(kn_eq(kn_tok(t, j), "h") && t->lo[j] != t->hi[j - 1])) {
+            *secs = nb->num * kn_con_val(u) as float;
+            if (kn_isk(t, j + 1, C_HALF) && kn_con_val(u) >= 60) { *secs = *secs + kn_con_val(u) as float / 2.0; return j + 2; }      // 2時間半, 两个半小时
+            return j + 1;
+        }
+    }
+    if (kn_isk(t, i, C_ART) && kn_isk(t, i + 1, C_UNIT)) { *secs = kn_kv(t, i + 1, C_UNIT) as float; return i + 2; }
+    if (kn_isk(t, i, C_HALF)) {                                              // half an hour, 半小时
+        var j = i + 1; if (kn_isk(t, j, C_ART)) { j++; }
+        if (kn_isk(t, j, C_UNIT)) { *secs = kn_kv(t, j, C_UNIT) as float / 2.0; return j + 1; }
+    }
+    if (kn_isk(t, i, C_ART) && kn_isk(t, i + 1, C_HALF) && kn_isk(t, i + 2, C_UNIT)) { *secs = kn_kv(t, i + 2, C_UNIT) as float / 2.0; return i + 3; }   // eine halbe Stunde
+    return i;
+}
+fn kn_scan_durations(t: *KnToks, all: *KnVec, at: *int) {
+    var i = 0;
+    while (i < t->n) {
+        var s = 0.0; let j = kn_duration_piece(t, at, i, &s);
+        if (j == i) { i++; continue; }
+        var total = s; var end = j;
+        loop {
+            var k = end; if (kn_isk(t, k, C_AND) && !kn_isk(t, k, C_NUM)) { k++; }
+            var s2 = 0.0; let k2 = kn_duration_piece(t, at, k, &s2);
+            if (k2 == k) { break; }
+            total = total + s2; end = k2;
+        }
+        // "an hour and a half"
+        if (kn_isk(t, end, C_AND) && kn_isk(t, end + 1, C_ART) && kn_isk(t, end + 2, C_HALF)) { total = total * 1.5; end = end + 3; }
+        kn_vec_push(all, kn_ent_make(t, KN_E_DURATION, i, end, kn_iso_duration(total as int), total, 0.9) as int);
+        i = end;
+    }
+}
+
+// ======================================================================= times
+fn kn_fmt_hhmm(h: int, m: int) -> *u8 { let sb = kn_sb_new(); kn_sb_i2(sb, h); kn_sb_c(sb, ':'); kn_sb_i2(sb, m); return kn_sb_take(sb); }
+fn kn_apply_part(h: int, part: int) -> int {
+    if (part == 3) { if (h == 12) { return 0; } if (h <= 5) { return h; } if (h < 12) { return h + 12; } return h; }     // at night: 2 is 02:00, 9 is 21:00
+    if (part == 2 && h < 12) { return h + 12; }
+    if (part == 1 && h == 12) { return 0; }
+    return h;
+}
+/// a bare 12-hour clock reading is guessed: 1..6 and 12 are afternoon, 7..11 morning
+fn kn_guess_hour(h: int) -> int { if (h >= 1 && h <= 12) { if (h <= 6 || h == 12) { return (h % 12) + 12; } } return h; }
+fn kn_part_of(t: *KnToks, j: int) -> int {          // 1 = am, 2 = pm, 0 = no part-of-day word at j
+    if (kn_isk(t, j, C_AM)) { return 1; }
+    if (kn_isk(t, j, C_PM)) { return 2; }
+    if (kn_isk(t, j, C_PART)) { return kn_kv(t, j, C_PART); }
+    return 0;
+}
+fn kn_skip_word(t: *KnToks, j: int) -> bool { return kn_isk(t, j, C_FUTPRE) || kn_isk(t, j, C_OF) || kn_isk(t, j, C_THE) || kn_isk(t, j, C_AT) || kn_isk(t, j, C_FILLER); }
+/// a part-of-day word after position j, possibly behind "in the", "de la", "at": returns the part and the number of tokens used (*len)
+fn kn_part_after(t: *KnToks, j: int, len: *int) -> int {
+    *len = 0; var k = j; var steps = 0;
+    while (steps < 3 && kn_skip_word(t, k) && kn_part_of(t, k) == 0) { k++; steps++; }
+    let p = kn_part_of(t, k);
+    if (p == 0) { return 0; }
+    *len = k - j + 1; return p;
+}
+/// a part-of-day word right before position j (the "at" of "الساعة" in between is allowed); *lo = its index
+fn kn_part_before(t: *KnToks, j: int, lo: *int) -> int {
+    var k = j - 1;
+    if (kn_isk(t, k, C_AT) && kn_part_of(t, k - 1) != 0) { k--; }
+    let p = kn_part_of(t, k);
+    if (p == 0 || k >= j) { return 0; }
+    if (kn_isk(t, k, C_AT) || kn_isk(t, k, C_REL)) { return 0; }                // "morgen"/"mañana" before an hour is the day, not the part of the day
+    *lo = k; return p;
+}
+/// an hour at token j: a number 0..24 or an ordinal hour word; *end is the next token
+fn kn_hour_at(t: *KnToks, at: *int, j: int, h: *int, end: *int) -> bool {
+    let nb = kn_numat(at, j, t->n);
+    if (nb != null && nb->num == floor(nb->num) && nb->num >= 0.0 && nb->num <= 24.0) { *h = nb->num as int; *end = nb->hi; return true; }
+    if (kn_isk(t, j, C_HOURORD)) { *h = kn_kv(t, j, C_HOURORD); *end = j + 1; return true; }
+    return false;
+}
+fn kn_minute_at(t: *KnToks, at: *int, j: int, m: *int, end: *int) -> bool {     // minutes after an hour marker: 30, 30分, 半, 一刻
+    if (kn_isk(t, j, C_HALF)) { *m = 30; *end = j + 1; return true; }
+    if (kn_isk(t, j, C_QUARTER)) { *m = 15; *end = j + 1; return true; }
+    let nb = kn_numat(at, j, t->n);
+    if (nb != null && nb->num == floor(nb->num) && nb->num >= 0.0 && nb->num <= 59.0) { *m = nb->num as int; var e = nb->hi; if (kn_isk(t, e, C_MINMARK)) { e++; } *end = e; return true; }
+    return false;
+}
+fn kn_time_push(t: *KnToks, all: *KnVec, lo: int, hi: int, h: int, m: int, score: float) {
+    var hh = h; var mm = m;
+    if (mm < 0) { mm = mm + 60; hh = hh - 1; }
+    if (hh < 0) { hh = hh + 24; }
+    hh = hh % 24;
+    kn_vec_push(all, kn_ent_make(t, KN_E_TIME, lo, hi, kn_fmt_hhmm(hh, mm), (hh * 60 + mm) as float, score) as int);
+}
+
+/// the time of day whose first token is i, if any; fills lo/hi (token range), h, m and the score.  Returns false when none starts here.
+fn kn_try_time(t: *KnToks, at: *int, i: int, o: *int, score: *float) -> bool {
+    let n = t->n;
+    // noon, midnight
+    if (kn_isk(t, i, C_NOON)) { o[0] = i; o[1] = i + 1; o[2] = 12; o[3] = 0; *score = 0.95; return true; }
+    if (kn_isk(t, i, C_MIDNIGHT)) { o[0] = i; o[1] = i + 1; o[2] = 0; o[3] = 0; *score = 0.95; return true; }
+    // a clock reading: 5:30, 17:45:00, with am/pm or a part of the day before or after
+    let w = kn_tok(t, i);
+    if (t->kind[i] == KN_T_NUM && kn_index(w, ':') > 0 && kn_index(w, '/') < 0 && kn_index(w, '-') < 0) {
+        let parts = kn_split(w, ':', false);
+        var okc = (parts->len == 2 || parts->len == 3) && strlen(kn_vec_str(parts, 0)) <= 2 && strlen(kn_vec_str(parts, 1)) == 2;
+        var h = 0; var m = 0; if (okc) { h = atoi(kn_vec_str(parts, 0)); m = atoi(kn_vec_str(parts, 1)); }
+        kn_vec_free_deep(parts);
+        if (okc && h <= 23 && m <= 59) {
+            var lo = i; var hi = i + 1; var plo = 0; var alen = 0;
+            var part = kn_part_before(t, i, &plo); if (part != 0) { lo = plo; }
+            let pa = kn_part_after(t, i + 1, &alen); if (pa != 0 && part == 0) { part = pa; hi = i + 1 + alen; }
+            if (kn_isk(t, hi, C_OCLOCK)) { hi++; }
+            if (part != 0 && h > 12) { part = 0; lo = i; hi = i + 1; if (kn_isk(t, hi, C_OCLOCK)) { hi++; } }     // a 24-hour reading needs no part of the day
+            o[0] = lo; o[1] = hi; o[2] = kn_apply_part(h, part); o[3] = m; *score = part != 0 ? 0.97 : 0.9; return true;
+        }
+    }
+    // prefix words that carry their own minutes: halb sechs, половина шестого, साढ़े पाँच, सवा पाँच, पौने छह
+    let hp = kn_isk(t, i, C_HALFPRE); let qt = kn_isk(t, i, C_QTRTO); let qp = kn_isk(t, i, C_QTRPAST); let hpast = kn_isk(t, i, C_HALFPAST);
+    if (hp || qt || qp || hpast) {
+        var h0 = 0; var e = 0;
+        if (kn_hour_at(t, at, i + 1, &h0, &e) && h0 >= 1 && h0 <= 12) {
+            var hh = h0; var mm = 0;
+            if (hp) { hh = h0 - 1; mm = 30; } else if (qt) { hh = h0 - 1; mm = 45; } else if (qp) { mm = 15; } else { mm = 30; }
+            if (hh == 0) { hh = 12; }
+            var hi = e; if (kn_isk(t, hi, C_OCLOCK)) { hi++; }
+            var alen = 0; var plo = 0; var part = kn_part_before(t, i, &plo); var lo = i; if (part != 0) { lo = plo; }
+            if (part == 0) { part = kn_part_after(t, hi, &alen); if (part != 0) { hi = hi + alen; } }
+            o[0] = lo; o[1] = hi; o[2] = part != 0 ? kn_apply_part(hh, part) : kn_guess_hour(hh); o[3] = mm; *score = part != 0 ? 0.9 : 0.7; return true;
+        }
+    }
+    if (kn_isk(t, i, C_HHMM) && kn_isk(t, i + 1, C_OCLOCK)) {              // डेढ़ बजे = 1:30, ढाई बजे = 2:30
+        let v = kn_kv(t, i, C_HHMM); var alen = 0; var plo = 0; var part = kn_part_before(t, i, &plo); var lo = i; if (part != 0) { lo = plo; }
+        var hi = i + 2; if (part == 0) { part = kn_part_after(t, hi, &alen); if (part != 0) { hi = hi + alen; } }
+        o[0] = lo; o[1] = hi; o[2] = part != 0 ? kn_apply_part(v / 100, part) : kn_guess_hour(v / 100); o[3] = v % 100; *score = part != 0 ? 0.9 : 0.7; return true;
+    }
+    // minutes first: half past six, quarter to six, 10 past 3, viertel nach fünf, без пятнадцати шесть
+    {
+        var minutes = -1; var after = 0; var reversed = false;
+        if (kn_isk(t, i, C_HALF)) { minutes = 30; after = i + 1; }
+        else if (kn_isk(t, i, C_QUARTER)) { minutes = 15; after = i + 1; }
+        else if (kn_isk(t, i, C_TO) && t->lang == KL_RU) { let nbm = kn_numat(at, i + 1, n); if (nbm != null && nbm->num >= 1.0 && nbm->num <= 29.0) { minutes = nbm->num as int; after = nbm->hi; reversed = true; } else if (kn_isk(t, i + 1, C_QUARTER)) { minutes = 15; after = i + 2; reversed = true; } }
+        else { let nb = kn_numat(at, i, n); if (nb != null && nb->num >= 1.0 && nb->num <= 29.0 && nb->num == floor(nb->num)) { minutes = nb->num as int; after = nb->hi; } }
+        if (minutes > 0) {
+            var h0 = 0; var e = 0; var minus = false; var hs = after;
+            if (reversed) { minus = true; }
+            else if (kn_isk(t, after, C_PAST)) { hs = after + 1; }
+            else if (kn_isk(t, after, C_TO)) { minus = true; hs = after + 1; }
+            else { hs = -1; }
+            if (hs >= 0 && kn_hour_at(t, at, hs, &h0, &e) && h0 >= 1 && h0 <= 12 && (minutes == 30 || minutes == 15 || minutes % 5 == 0)) {
+                var hh = h0; var mm = minutes;
+                if (minus) { hh = h0 - 1; mm = 60 - minutes; if (hh == 0) { hh = 12; } }
+                var alen = 0; let part = kn_part_after(t, e, &alen);
+                o[0] = i; o[1] = e + alen; o[2] = part != 0 ? kn_apply_part(hh, part) : kn_guess_hour(hh); o[3] = mm; *score = part != 0 ? 0.9 : 0.7; return true;
+            }
+        }
+    }
+    // an hour: with am/pm or a part of the day, with an hour marker (5 o'clock, 5点, 5時, 5 बजे, 5 Uhr), "y media", or bare after "at"
+    var h = 0; var e = 0;
+    if (kn_hour_at(t, at, i, &h, &e)) {
+        var lo = i; var hi = e; var plo = 0; var alen = 0;
+        var part = kn_part_before(t, i, &plo); if (part != 0) { lo = plo; }
+        // marked by an hour word
+        if (kn_isk(t, e, C_OCLOCK) && h >= 0 && h <= 23) {
+            hi = e + 1; var m = 0; var me = 0;
+            if (part == 0 && kn_isk(t, i - 1, C_AT)) { lo = i - 1; }
+            if (kn_minute_at(t, at, hi, &m, &me)) { hi = me; }
+            if (part == 0) { part = kn_part_after(t, hi, &alen); if (part != 0) { hi = hi + alen; } }
+            let exact = part != 0 || h > 12 || h == 0;
+            o[0] = lo; o[1] = hi; o[2] = part != 0 ? kn_apply_part(h, part) : (exact ? h : kn_guess_hour(h)); o[3] = m; *score = part != 0 ? 0.93 : (exact ? 0.9 : 0.65); return true;
+        }
+        // Spanish and Arabic: "las cinco y media", "las cinco menos cuarto", "الخامسة والنصف", "الخامسة إلا ربعا"
+        if (h >= 1 && h <= 12) {
+            var mm = -1; var he = e; var minus = false;
+            let andtok = (t->lang == KL_ES && kn_isk(t, e, C_AND));
+            if (andtok || (t->lang == KL_AR && (kn_isk(t, e, C_HALF) || kn_isk(t, e, C_QUARTER)) && kn_waw(t, e))) {
+                let k = andtok ? e + 1 : e;
+                var m2 = 0; var ke = 0;
+                if (kn_isk(t, k, C_HALF)) { mm = 30; he = k + 1; } else if (kn_isk(t, k, C_QUARTER)) { mm = 15; he = k + 1; }
+                else if (andtok && kn_minute_at(t, at, k, &m2, &ke) && m2 >= 1) { mm = m2; he = ke; }
+            } else if ((t->lang == KL_ES || t->lang == KL_AR) && kn_isk(t, e, C_TO)) {
+                if (kn_isk(t, e + 1, C_QUARTER)) { mm = 45; minus = true; he = e + 2; }
+                else { var m2 = 0; var ke = 0; if (kn_minute_at(t, at, e + 1, &m2, &ke) && m2 >= 1 && m2 <= 29) { mm = 60 - m2; minus = true; he = ke; } }
+            }
+            if (mm >= 0) {
+                var hh = h; if (minus) { hh = h - 1; if (hh == 0) { hh = 12; } }
+                if (part == 0) { part = kn_part_after(t, he, &alen); if (part != 0) { he = he + alen; } }
+                o[0] = lo; o[1] = he; o[2] = part != 0 ? kn_apply_part(hh, part) : kn_guess_hour(hh); o[3] = mm; *score = part != 0 ? 0.92 : 0.7; return true;
+            }
+        }
+        // "5 pm", "7 in the morning", "5 de la tarde", "5 مساء"
+        if (part == 0) { part = kn_part_after(t, e, &alen); if (part != 0) { hi = e + alen; } }
+        if (part != 0 && h >= 1 && h <= 12) { o[0] = lo; o[1] = hi; o[2] = kn_apply_part(h, part); o[3] = 0; *score = 0.97; return true; }
+        // bare hour after "at"/"um"/"a las": at 5
+        var ai = i - 1; if (kn_isk(t, ai, C_THE)) { ai--; }
+        if (kn_isk(t, ai, C_AT) && h >= 0 && h <= 23 && t->kind[i] == KN_T_NUM && strlen(kn_tok(t, i)) <= 2) {
+            var bad = false;
+            if (e < n) { let nx = kn_tok(t, e); if (kn_isk(t, e, C_UNIT) || kn_eq(nx, "people") || kn_eq(nx, "persons") || kn_isk(t, e, C_PCT)) { bad = true; } }
+            if (!bad) { let exact = h > 12 || h == 0; o[0] = i; o[1] = e; o[2] = exact ? h : kn_guess_hour(h); o[3] = 0; *score = exact ? 0.9 : 0.65; return true; }
+        }
+    }
+    return false;
+}
+fn kn_scan_times(t: *KnToks, all: *KnVec, at: *int) {
+    var i = 0; var o: int[4]; var sc = 0.0;
+    while (i < t->n) {
+        if (kn_try_time(t, at, i, &o[0], &sc)) { kn_time_push(t, all, o[0], o[1], o[2], o[3], sc); i = kn_max(o[1], i + 1); } else { i++; }
+    }
+}
+
+// ======================================================================= dates
+fn kn_fmt_ymd(y: int, m: int, d: int) -> *u8 { let sb = kn_sb_new(); kn_sb_i(sb, y); kn_sb_c(sb, '-'); kn_sb_i2(sb, m); kn_sb_c(sb, '-'); kn_sb_i2(sb, d); return kn_sb_take(sb); }
+fn kn_fmt_days(days: int) -> *u8 { var c: int[3]; kn_civil_from_days(days, &c[0]); return kn_fmt_ymd(c[0], c[1], c[2]); }
+fn kn_push_date(t: *KnToks, all: *KnVec, lo: int, hi: int, days: int, score: float) {
+    kn_vec_push(all, kn_ent_make(t, KN_E_DATE, lo, hi, kn_fmt_days(days), days as float, score) as int);
+}
+/// a month/day without a year means the next time it happens (today counts)
+fn kn_resolve_md(m: int, d: int) -> int {
+    var c: int[3]; let today = kn_today_days(); kn_civil_from_days(today, &c[0]);
+    var y = c[0]; var days = kn_days_from_civil(y, m, d);
+    if (days < today) { y++; days = kn_days_from_civil(y, m, d); }
+    return days;
+}
+fn kn_year2(y: int) -> int { if (y < 100) { return y < 70 ? 2000 + y : 1900 + y; } return y; }
+/// a plain integer token (digits only, at most `maxlen` digits) -> value, else -1
+fn kn_int_tok(t: *KnToks, j: int, maxlen: int) -> int {
+    if (j < 0 || j >= t->n || t->kind[j] != KN_T_NUM) { return -1; }
+    let w = kn_tok(t, j); let n = strlen(w);
+    if (n == 0 || n > maxlen) { return -1; }
+    for (i in 0..n) { if (!kn_isdig(w[i])) { return -1; } }
+    return atoi(w);
+}
+/// a day of the month at token j: 5, 5th, fifth, twenty first, five; *end = the next token
+fn kn_daynum_at(t: *KnToks, at: *int, j: int, d: *int, end: *int) -> bool {
+    let v = kn_int_tok(t, j, 2);
+    if (v >= 1 && v <= 31) { *d = v; var e = j + 1; if (kn_isk(t, e, C_ORDSUF) && t->lo[e] == t->hi[e - 1]) { e++; } *end = e; return true; }
+    if (kn_isk(t, j, C_ORD) && kn_kv(t, j, C_ORD) >= 1 && kn_kv(t, j, C_ORD) <= 31) { *d = kn_kv(t, j, C_ORD); *end = j + 1; return true; }
+    if (kn_isk(t, j, C_TENS) && kn_isk(t, j + 1, C_ORD) && kn_kv(t, j + 1, C_ORD) > 0 && kn_kv(t, j + 1, C_ORD) < 10) { let x = kn_kv(t, j, C_TENS) + kn_kv(t, j + 1, C_ORD); if (x <= 31) { *d = x; *end = j + 2; return true; } }
+    let nb = kn_numat(at, j, t->n);
+    if (nb != null && t->kind[j] == KN_T_WORD && nb->num == floor(nb->num) && nb->num >= 1.0 && nb->num <= 31.0) { *d = nb->num as int; *end = nb->hi; return true; }
+    return false;
+}
+/// a four-digit year after position j (a comma and "of" may come first); *hi = the token after the year
+fn kn_year_after(t: *KnToks, j: int, hi: *int) -> int {
+    var k = j; if (k < t->n && kn_eq(kn_tok(t, k), ",")) { k++; } if (kn_isk(t, k, C_OF)) { k++; }
+    let y = kn_int_tok(t, k, 4);
+    if (y >= 1900 && y <= 2200 && strlen(kn_tok(t, k)) == 4) { *hi = k + 1; return y; }
+    return 0;
+}
+fn kn_cal_unit(secs: int) -> int {       // 1 day, 2 week, 3 month, 4 year, 5 fortnight, 0 not a calendar unit
+    if (secs == 86400) { return 1; } if (secs == 604800) { return 2; } if (secs == 2592000) { return 3; } if (secs == 31536000) { return 4; } if (secs == 1209600) { return 5; }
+    return 0;
+}
+fn kn_shift_days(today: int, unit: int, k: int) -> int {
+    if (unit == 1) { return today + k; } if (unit == 2) { return today + 7 * k; } if (unit == 5) { return today + 14 * k; }
+    if (unit == 3) { return kn_add_months(today, k); }
+    return kn_add_months(today, 12 * k);
+}
+/// the date of a weekday: mod -1 = the last one, 1 = the one in next calendar week (weeks start on Monday), 0 = the coming one
+fn kn_weekday_date(today: int, wd: int, mod: int) -> int {
+    let cur = kn_weekday(today);
+    if (mod == -1) { var diff = cur - wd; if (diff <= 0) { diff = diff + 7; } return today - diff; }
+    if (mod == 1) { return today + (7 - cur) + wd; }
+    var diff = wd - cur; if (diff <= 0) { diff = diff + 7; }
+    return today + diff;
+}
+
+fn kn_scan_dates(t: *KnToks, all: *KnVec, at: *int) {
+    let today = kn_today_days(); let n = t->n;
+    var i = 0;
+    while (i < n) {
+        let w = kn_tok(t, i);
+        // ---- numeric forms: 2026-12-13, 13/12/2026, 12-13-2026, 13.12.2026, 13/12
+        if (t->kind[i] == KN_T_NUM && (kn_index(w, '/') > 0 || kn_index(w, '-') > 0 || kn_index(w, '.') > 0) && kn_index(w, ':') < 0) {
+            var sep = '/'; if (kn_index(w, '/') < 0) { sep = kn_index(w, '-') > 0 ? '-' : '.'; }
+            let parts = kn_split(w, sep, false);
+            var made = false;
+            if (parts->len == 3) {
+                let a = atoi(kn_vec_str(parts, 0)); let b = atoi(kn_vec_str(parts, 1)); let c = atoi(kn_vec_str(parts, 2));
+                var y = 0; var m = 0; var d = 0;
+                if (strlen(kn_vec_str(parts, 0)) == 4) { y = a; m = b; d = c; }
+                else if (kn_date_dmy != 0) { d = a; m = b; y = kn_year2(c); }
+                else { m = a; d = b; y = kn_year2(c); }
+                if (kn_valid_date(y, m, d)) { kn_push_date(t, all, i, i + 1, kn_days_from_civil(y, m, d), 0.97); made = true; }
+                else if (strlen(kn_vec_str(parts, 0)) != 4) {
+                    let y2 = kn_year2(c); let m2 = kn_date_dmy != 0 ? a : b; let d2 = kn_date_dmy != 0 ? b : a;
+                    if (kn_valid_date(y2, m2, d2)) { kn_push_date(t, all, i, i + 1, kn_days_from_civil(y2, m2, d2), 0.8); made = true; }
+                }
+            } else if (parts->len == 2 && sep == '/') {
+                let a = atoi(kn_vec_str(parts, 0)); let b = atoi(kn_vec_str(parts, 1));
+                let d = kn_date_dmy != 0 ? a : b; let m = kn_date_dmy != 0 ? b : a;
+                if (m >= 1 && m <= 12 && d >= 1 && d <= 31 && kn_valid_date(2024, m, d)) { kn_push_date(t, all, i, i + 1, kn_resolve_md(m, d), 0.75); made = true; }
+            }
+            kn_vec_free_deep(parts);
+            if (made) { i++; continue; }
+        }
+        // ---- 2026年12月13日, 12月13日, 3月5号
+        let nb0 = kn_numat(at, i, n);
+        if (nb0 != null) {
+            var p = i; var y = 0; var ok = false;
+            if (nb0->num >= 1000.0 && nb0->num <= 2999.0 && kn_isk(t, nb0->hi, C_YEARMARK)) { y = nb0->num as int; p = nb0->hi + 1; }
+            let nm = kn_numat(at, p, n);
+            if (nm != null && nm->num >= 1.0 && nm->num <= 12.0 && nm->num == floor(nm->num) && kn_isk(t, nm->hi, C_MONMARK)) {
+                let nd = kn_numat(at, nm->hi + 1, n);
+                if (nd != null && nd->num >= 1.0 && nd->num <= 31.0 && nd->num == floor(nd->num) && kn_isk(t, nd->hi, C_DAYMARK)) {
+                    let m = nm->num as int; let d = nd->num as int; let hi = nd->hi + 1;
+                    if (y > 0 && kn_valid_date(y, m, d)) { kn_push_date(t, all, i, hi, kn_days_from_civil(y, m, d), 0.97); ok = true; }
+                    else if (y == 0 && kn_valid_date(2024, m, d)) { kn_push_date(t, all, i, hi, kn_resolve_md(m, d), 0.9); ok = true; }
+                    if (ok) { i = hi; continue; }
+                }
+            }
+        }
+        // ---- month names:  march 5 [2027] | 5th [of] march [2027] | 5 de marzo de 2027 | 5. März 2027 | 5 марта 2027
+        if (kn_isk(t, i, C_MONTH) && kn_is_wordtok(t, i)) {
+            let mon = kn_kv(t, i, C_MONTH);
+            var d = 0; var lo = i; var hi = i + 1; var found = false; var e = 0;
+            var jj = i + 1; if (kn_isk(t, jj, C_THE)) { jj++; }
+            if (kn_daynum_at(t, at, jj, &d, &e) && !(kn_int_tok(t, jj, 4) > 31)) { hi = e; found = true; }
+            if (!found && i > 0) {
+                var k = i - 1;
+                if (k >= 0 && kn_eq(kn_tok(t, k), ".")) { k--; }
+                if (k >= 0 && kn_isk(t, k, C_OF)) { k--; }
+                for (back in 0..2) {
+                    let s = k - back;
+                    if (s >= 0 && kn_daynum_at(t, at, s, &d, &e) && (e == k + 1 || (e == k + 1 && true))) { lo = s; found = true; break; }
+                }
+                if (found && lo > 0 && kn_isk(t, lo - 1, C_THE)) { lo = lo - 1; }
+                if (found) { hi = i + 1; }
+            }
+            if (found) {
+                var y = 0; var ye = hi; let yy = kn_year_after(t, hi, &ye); if (yy > 0) { y = yy; hi = ye; }
+                var days = 0;
+                if (y > 0) { if (!kn_valid_date(y, mon, d)) { i++; continue; } days = kn_days_from_civil(y, mon, d); }
+                else { if (!kn_valid_date(2024, mon, d)) { i++; continue; } days = kn_resolve_md(mon, d); }
+                kn_push_date(t, all, lo, hi, days, y > 0 ? 0.97 : 0.9);
+                i = hi; continue;
+            }
+        }
+        if (!kn_is_wordtok(t, i)) { i++; continue; }
+        // ---- today, tomorrow, yesterday, the day after tomorrow
+        if (kn_isk(t, i, C_REL)) {
+            // a leading "pasado" (es) / after (en) is handled at its own token; here: the plain word
+            if (kn_isk(t, i, C_PART) && i > 0 && (kn_isk(t, i - 1, C_THE) || kn_isk(t, i - 1, C_OF))) { i++; continue; }
+            if (!(i > 0 && kn_isk(t, i - 1, C_DAYAFTER) && kn_kv(t, i, C_REL) == 1) && !(i > 0 && kn_isk(t, i - 1, C_FUTPRE) && t->lang == KL_AR && kn_kv(t, i, C_REL) == 1)) {
+                kn_push_date(t, all, i, i + 1, today + kn_kv(t, i, C_REL), 0.95); i++; continue;
+            }
+        }
+        if (kn_isk(t, i, C_UNIT) && kn_kv(t, i, C_UNIT) == 86400 && kn_isk(t, i + 1, C_DAYAFTER) && kn_isk(t, i + 2, C_REL) && kn_kv(t, i + 2, C_REL) == 1) {
+            var lo = i; if (lo > 0 && kn_isk(t, lo - 1, C_THE)) { lo--; } kn_push_date(t, all, lo, i + 3, today + 2, 0.95); i = i + 3; continue;
+        }
+        if (kn_isk(t, i, C_UNIT) && kn_kv(t, i, C_UNIT) == 86400 && kn_isk(t, i + 1, C_DAYBEFORE) && kn_isk(t, i + 2, C_REL) && kn_kv(t, i + 2, C_REL) == -1) {
+            var lo = i; if (lo > 0 && kn_isk(t, lo - 1, C_THE)) { lo--; } kn_push_date(t, all, lo, i + 3, today - 2, 0.95); i = i + 3; continue;
+        }
+        if (kn_isk(t, i, C_DAYAFTER) && kn_isk(t, i + 1, C_REL) && kn_kv(t, i + 1, C_REL) == 1 && !(i > 0 && kn_isk(t, i - 1, C_UNIT))) { kn_push_date(t, all, i, i + 2, today + 2, 0.95); i = i + 2; continue; }
+        if (t->lang == KL_AR && kn_isk(t, i, C_FUTPRE) && kn_isk(t, i + 1, C_REL) && kn_kv(t, i + 1, C_REL) == 1) { kn_push_date(t, all, i, i + 2, today + 2, 0.9); i = i + 2; continue; }
+        // ---- weekdays: monday | this friday | next friday | last friday | 下周五 | 来週の金曜日 | الجمعة القادمة | viernes que viene
+        var wk = kn_tk(t, i, C_WDAY);
+        if (wk == 0) { let wkw = kn_tk(t, i, C_WDAYW); if (wkw != 0 && i > 0 && (kn_isk(t, i - 1, C_AT) || kn_isk(t, i - 1, C_ON) || kn_isk(t, i - 1, C_MOD))) { wk = wkw; } }
+        if (wk != 0) {
+            let wd = kn_con_val(wk); var mod = 0; var lo = i; var hi = i + 1;
+            if (i > 0 && kn_isk(t, i - 1, C_MOD)) { mod = kn_kv(t, i - 1, C_MOD); lo = i - 1; }
+            else if (i > 0 && kn_isk(t, i - 1, C_MODUNIT) && kn_kv(t, i - 1, C_MODUNIT) % 100000000 == 604800) { mod = kn_kv(t, i - 1, C_MODUNIT) / 100000000 - 1; lo = i - 1; }
+            else if (i > 1 && kn_isk(t, i - 1, C_OF) && kn_isk(t, i - 2, C_MODUNIT) && kn_kv(t, i - 2, C_MODUNIT) % 100000000 == 604800) { mod = kn_kv(t, i - 2, C_MODUNIT) / 100000000 - 1; lo = i - 2; }
+            else if (i > 1 && kn_isk(t, i - 1, C_UNIT) && kn_kv(t, i - 1, C_UNIT) == 604800 && kn_isk(t, i - 2, C_MOD)) { mod = kn_kv(t, i - 2, C_MOD); lo = i - 2; }
+            else {
+                var q = i + 1; if (kn_isk(t, q, C_FILLER)) { q++; }
+                if (kn_isk(t, q, C_MOD)) { mod = kn_kv(t, q, C_MOD); hi = q + 1; }
+            }
+            kn_push_date(t, all, lo, hi, kn_weekday_date(today, wd, mod), 0.88); i = hi; continue;
+        }
+        // ---- next week / next month / next year / 下个月 / 来月 / 明年
+        if (kn_isk(t, i, C_MODUNIT)) {
+            let v = kn_kv(t, i, C_MODUNIT); let md = v / 100000000 - 1; let un = kn_cal_unit(v % 100000000);
+            var nx = i + 1; if (kn_isk(t, nx, C_OF)) { nx++; }
+            if (un != 0 && !(kn_isk(t, nx, C_WDAY) && un == 2)) { kn_push_date(t, all, i, i + 1, kn_shift_days(today, un, md), 0.6); i++; continue; }
+        }
+        if (kn_isk(t, i, C_MOD) && kn_kv(t, i, C_MOD) != 0) {
+            var j = i + 1; if (kn_isk(t, j, C_FILLER)) { j++; }
+            let un = kn_cal_unit(kn_kv(t, j, C_UNIT));
+            if ((un == 2 || un == 3 || un == 4) && !(kn_isk(t, j + 1, C_WDAY))) { kn_push_date(t, all, i, j + 1, kn_shift_days(today, un, kn_kv(t, i, C_MOD)), 0.6); i = j + 1; continue; }
+        }
+        i++;
+    }
+    // ---- offsets: "in 3 days", "3 weeks from now", "2 days ago", "hace 3 días", "через неделю", "3 दिन बाद", "三天后"
+    for (i in 0..n) {
+        var lo = i; var cnt = 0.0; var uend = -1; var uval = 0; var pre = false;
+        let nb = kn_numat(at, i, n);
+        if (nb != null && nb->hi < n) {
+            var j = nb->hi; if (kn_isk(t, j, C_FILLER) && kn_isk(t, j + 1, C_UNIT)) { j++; }
+            let u = kn_tk(t, j, C_UNIT);
+            if (u != 0) { cnt = nb->num; uend = j + 1; uval = kn_con_val(u); }
+        } else if (kn_isk(t, i, C_NUMUNIT)) { let v = kn_kv(t, i, C_NUMUNIT); cnt = (v / 100000000) as float; uval = v % 100000000; uend = i + 1; }
+        else if (kn_isk(t, i, C_ART) && kn_isk(t, i + 1, C_UNIT)) { cnt = 1.0; uend = i + 2; uval = kn_kv(t, i + 1, C_UNIT); }
+        else if ((kn_isk(t, i, C_FUTPRE) || kn_isk(t, i, C_PASTPRE)) && kn_isk(t, i + 1, C_UNIT)) { cnt = 1.0; uend = i + 2; uval = kn_kv(t, i + 1, C_UNIT); pre = true; }
+        if (uend < 0) { continue; }
+        let unit = kn_cal_unit(uval);
+        if (unit == 0) { continue; }
+        var dir = 0; var hi = uend;
+        var pi = lo - 1;
+        if (pre) { dir = kn_isk(t, i, C_FUTPRE) ? 1 : -1; }
+        else {
+            if (pi >= 0 && kn_isk(t, pi, C_OF) && (kn_isk(t, pi - 1, C_FUTPRE) || kn_isk(t, pi - 1, C_PASTPRE))) { pi--; }
+            if (pi >= 0 && kn_isk(t, pi, C_FUTPRE)) { dir = 1; lo = pi; }
+            else if (pi >= 0 && kn_isk(t, pi, C_PASTPRE)) { dir = -1; lo = pi; }
+        }
+        if (kn_isk(t, uend, C_PASTPOST)) { dir = -1; hi = uend + 1; }
+        else if (kn_isk(t, uend, C_FROM) && (kn_isk(t, uend + 1, C_NOW) || (kn_isk(t, uend + 1, C_REL) && kn_kv(t, uend + 1, C_REL) == 0))) { dir = 1; hi = uend + 2; }
+        else if (kn_isk(t, uend, C_FUTPOST)) { dir = 1; hi = uend + 1; }
+        if (dir == 0) { continue; }
+        let k = cnt as int;
+        kn_push_date(t, all, lo, hi, kn_shift_days(today, unit, dir * k), 0.8);
+    }
+}
+
+// ======================================================================= e-mail, URL, phone (from the tokenizer)
+fn kn_scan_tokens_typed(t: *KnToks, all: *KnVec) {
+    for (i in 0..t->n) {
+        let k = t->kind[i];
+        if (k == KN_T_EMAIL) { kn_vec_push(all, kn_ent_make(t, KN_E_EMAIL, i, i + 1, kn_dup(kn_tok(t, i)), 0.0, 0.99) as int); }
+        else if (k == KN_T_URL) { kn_vec_push(all, kn_ent_make(t, KN_E_URL, i, i + 1, kn_dup(kn_tok(t, i)), 0.0, 0.99) as int); }
+        else if (k == KN_T_PHONE) {
+            let raw = kn_toks_span(t, i, i + 1); let sb = kn_sb_new();
+            for (c in 0..strlen(raw)) { if (kn_isdig(raw[c]) || (raw[c] == '+' && c == 0)) { kn_sb_c(sb, raw[c]); } }
+            kn_free(raw);
+            kn_vec_push(all, kn_ent_make(t, KN_E_PHONE, i, i + 1, kn_sb_take(sb), 0.0, 0.95) as int);
+        }
+    }
+}
+
+// ======================================================================= the domain gazetteer (entity types with synonyms)
+struct KnGaz { map: *KnMap, kind: *KnVec, canon: *KnVec, nxt: *KnVec, fuzzy: *KnVec, maxlen: int }
+fn kn_gaz_new() -> *KnGaz {
+    let g = kn_alloc(sizeof(KnGaz)) as *KnGaz;
+    g->map = kn_map_new(); g->kind = kn_vec_new(); g->canon = kn_vec_new(); g->nxt = kn_vec_new(); g->fuzzy = kn_vec_new(); g->maxlen = 1;
+    return g;
+}
+/// register `surface` as a way to write `canonical` for the entity kind `kind`
+fn kn_gaz_add(g: *KnGaz, kind: int, canonical: *u8, surface: *u8) {
+    let t = kn_tokenize(surface);
+    if (t->n == 0) { kn_toks_free(t); return; }
+    let key = kn_toks_join(t, 0, t->n);
+    let id = g->kind->len;
+    kn_vec_push(g->kind, kind); kn_vec_push(g->canon, kn_dup(canonical) as int); kn_vec_push(g->nxt, -1);
+    if (kn_map_has(g->map, key)) {
+        var cur = kn_map_get(g->map, key, -1);       // chain: append at the end unless the same entry is already there
+        var dup = false;
+        loop { if (g->kind->p[cur] == kind && kn_eq(kn_vec_str(g->canon, cur), canonical)) { dup = true; } if (g->nxt->p[cur] < 0) { break; } cur = g->nxt->p[cur]; }
+        if (dup) { g->kind->len--; kn_free(g->canon->p[g->canon->len - 1] as *u8); g->canon->len--; g->nxt->len--; }
+        else { g->nxt->p[cur] = id; }
+    } else { kn_map_put(g->map, key, id); }
+    if (t->n > g->maxlen) { g->maxlen = t->n; }
+    if (t->n == 1 && strlen(key) >= 5) { kn_vec_push(g->fuzzy, kn_dup(key) as int); }
+    kn_free(key); kn_toks_free(t);
+}
+/// every gazetteer match: exact (score 1.0), plural (0.95) and misspelt single words (0.8); longest forms first
+fn kn_scan_gaz(t: *KnToks, g: *KnGaz, all: *KnVec) {
+    if (g == null || g->kind->len == 0) { return; }
+    for (i in 0..t->n) {
+        if (t->kind[i] != KN_T_WORD && t->kind[i] != KN_T_NUM) { continue; }
+        var hit = false;
+        var L = kn_min(g->maxlen, t->n - i);
+        while (L >= 1) {
+            let key = kn_toks_join(t, i, i + L);
+            var id = kn_map_get(g->map, key, -1);
+            var sc = 1.0;
+            if (id < 0 && L == 1) {
+                let n = strlen(key);
+                if (n >= 4 && key[n - 1] == 's') { let st = kn_dupn(key, n - 1); id = kn_map_get(g->map, st, -1); kn_free(st); sc = 0.95; }
+                if (id < 0 && n >= 5 && key[n - 2] == 'e' && key[n - 1] == 's') { let st = kn_dupn(key, n - 2); id = kn_map_get(g->map, st, -1); kn_free(st); sc = 0.95; }
+            }
+            if (id >= 0) {
+                hit = true;
+                while (id >= 0) { kn_vec_push(all, kn_ent_make(t, g->kind->p[id], i, i + L, kn_dup(kn_vec_str(g->canon, id)), 0.0, sc) as int); id = g->nxt->p[id]; }
+            }
+            kn_free(key);
+            L--;
+        }
+        if (!hit && t->kind[i] == KN_T_WORD && strlen(kn_tok(t, i)) >= 5) {
+            let w = kn_tok(t, i); let lim = strlen(w) >= 9 ? 2 : 1;
+            var best = -1; var bd = lim + 1;
+            for (f in 0..g->fuzzy->len) {
+                let d = kn_editdist(w, kn_vec_str(g->fuzzy, f), lim);
+                if (d < bd && d > 0) { bd = d; best = f; }
+            }
+            if (best >= 0) {
+                var id = kn_map_get(g->map, kn_vec_str(g->fuzzy, best), -1);
+                while (id >= 0) { kn_vec_push(all, kn_ent_make(t, g->kind->p[id], i, i + 1, kn_dup(kn_vec_str(g->canon, id)), 0.0, 0.8 - 0.05 * (bd - 1) as float) as int); id = g->nxt->p[id]; }
+            }
+        }
+    }
+}
+
+// ======================================================================= the front door
+/// every entity candidate of the text (overlaps allowed).  `g` may be null.  Free with kn_ents_free.
+fn kn_extract_all(t: *KnToks, g: *KnGaz) -> *KnVec {
+    let all = kn_vec_new();
+    let at = kn_alloc((t->n + 1) * 8) as *int;
+    kn_scan_numbers(t, all, at);
+    kn_scan_ordinals(t, all);
+    kn_scan_money(t, all, at);
+    kn_scan_percent(t, all, at);
+    kn_scan_durations(t, all, at);
+    kn_scan_times(t, all, at);
+    kn_scan_dates(t, all, at);
+    kn_scan_tokens_typed(t, all);
+    kn_scan_gaz(t, g, all);
+    kn_free(at as *u8);
+    return all;
+}
+fn kn_kind_priority(k: int) -> int {
+    if (k >= KN_E_CUSTOM) { return 6; }
+    switch (k) { case 6: return 9; case 5: return 9; case 3: return 9; case 7: return 7; case 4: return 8; case 8: return 10; case 9: return 10; case 10: return 8; case 2: return 3; case 1: return 2; }
+    return 1;
+}
+/// a non-overlapping selection: longer spans first, then kind priority, then confidence.  The returned vector points at entities owned by `all`.
+fn kn_resolve(t: *KnToks, all: *KnVec) -> *KnVec {
+    let n = all->len; let order = kn_alloc((n + 1) * 8) as *int;
+    for (i in 0..n) { order[i] = i; }
+    for (i in 1..n) {                  // insertion sort by (length, priority, score) descending
+        let x = order[i]; let ex = kn_ent_at(all, x); var j = i - 1;
+        while (j >= 0) {
+            let ey = kn_ent_at(all, order[j]);
+            let lx = ex->hi - ex->lo; let ly = ey->hi - ey->lo;
+            var better = false;
+            if (lx != ly) { better = lx > ly; } else if (kn_kind_priority(ex->kind) != kn_kind_priority(ey->kind)) { better = kn_kind_priority(ex->kind) > kn_kind_priority(ey->kind); } else { better = ex->score > ey->score; }
+            if (!better) { break; }
+            order[j + 1] = order[j]; j--;
+        }
+        order[j + 1] = x;
+    }
+    let used = kn_alloc((t->n + 1) * 8) as *int; let out = kn_vec_new();
+    for (k in 0..n) {
+        let e = kn_ent_at(all, order[k]); var free_ = true;
+        for (p in e->lo..e->hi) { if (used[p] != 0) { free_ = false; } }
+        if (!free_) { continue; }
+        for (p in e->lo..e->hi) { used[p] = 1; }
+        kn_vec_push(out, e as int);
+    }
+    // sort by position
+    for (i in 1..out->len) { let x = out->p[i]; var j = i - 1; while (j >= 0 && kn_ent_at(out, j)->lo > kn_ent_at(out, i)->lo && false) { j--; } }
+    var swapped = true;
+    while (swapped) { swapped = false; for (i in 1..out->len) { if (kn_ent_at(out, i - 1)->lo > kn_ent_at(out, i)->lo) { let x = out->p[i]; out->p[i] = out->p[i - 1]; out->p[i - 1] = x; swapped = true; } } }
+    kn_free(order as *u8); kn_free(used as *u8);
+    return out;
+}

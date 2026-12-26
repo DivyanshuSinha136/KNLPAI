@@ -1,0 +1,17 @@
+// one assistant, eight languages: the reply follows the language of the user.  Run from the project directory: kcs run examples/07_languages.kc
+import "../knlpai.kc";
+
+fn say(ai: *KnAi, dl: *KnDialog, text: *u8) { println("you> ", text); println("bot> ", kn_dialog_say(dl, text)); }
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    let d = kn_domain_load("data/polyglot.knl"); if (d == null) { println("error:", kn_error()); return 1; }
+    let ai = kn_ai_train(d, kn_train_opts());
+    var dl = kn_dialog_new(ai);
+    say(ai, dl, "reserva un vuelo de Goa a Tokio mañana");
+    say(ai, dl, "ich möchte von London nach Paris fliegen am Freitag");
+    say(ai, dl, "订明天去东京的机票");          // asks where from, in Chinese
+    say(ai, dl, "果阿");
+    say(ai, dl, "航班ai555的状态是什么");
+    say(ai, dl, "спасибо");
+    return 0;
+}

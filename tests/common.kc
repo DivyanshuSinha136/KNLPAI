@@ -1,0 +1,26 @@
+// shared helpers for the knlpai tests
+import "../knlpai.kc";
+
+var t_fail: int;
+var t_pass: int;
+fn t_check(name: *u8, ok: bool) {
+    if (ok) { t_pass++; println("  ok   ", name); } else { t_fail++; println("  FAIL ", name); }
+}
+fn t_streq(name: *u8, got: *u8, want: *u8) {
+    if (got != null && strcmp(got, want) == 0) { t_pass++; println("  ok   ", name); }
+    else { t_fail++; println("  FAIL ", name, " got '", got == null ? "(null)" : got, "' want '", want, "'"); }
+}
+fn t_done() -> int { println(t_fail == 0 ? "PASS" : "FAIL", t_pass, "checks passed,", t_fail, "failed"); return t_fail == 0 ? 0 : 1; }
+/// the sample domains live in data/; tests run from the project directory or from tests/
+fn t_domain(name: *u8) -> *KnDomain {
+    let a = kn_cat("data/", name); var d = kn_domain_load(a);
+    if (d == null) { let b = kn_cat("../data/", name); d = kn_domain_load(b); }
+    if (d == null) { println("cannot load", name, kn_error()); }
+    return d;
+}
+/// the one entity of `kind` in the text, as its normalized value (null when none)
+fn t_ent(text: *u8, kind: int) -> *u8 {
+    let t = kn_tokenize(text); let all = kn_extract_all(t, null); let res = kn_resolve(t, all);
+    for (i in 0..res->len) { let e = kn_ent_at(res, i); if (e->kind == kind) { return kn_dup(e->val); } }
+    return null;
+}

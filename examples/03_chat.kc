@@ -1,0 +1,11 @@
+// 03_chat -- a scripted conversation with the dialogue manager.   kcs run examples/03_chat.kc
+import "../knlpai.kc";
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    let ai = kn_ai_train(kn_domain_load("data/pizza.knl"), kn_train_opts());
+    let dl = kn_dialog_new(ai);
+    let turns = kn_split("hey|i want a pizza|large|pepperoni and olives please|where is my pizza|tell me a joke", '|', true);
+    for (i in 0..turns->len) { let u = kn_vec_str(turns, i); println("you:", u); println("bot:", kn_dialog_say(dl, u)); }
+    return 0;
+}

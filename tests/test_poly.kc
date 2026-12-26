@@ -1,0 +1,110 @@
+// end to end in eight languages: intent, slots, replies, the language tags (template.xx / ask.xx / say.xx / langs:) and the linter's view of them.
+// "today" is Sunday 2026-12-13, so "tomorrow" is 2026-12-14.  Sentences are held out: none of them is a training example.
+import "common.kc";
+
+fn booking(ai: *KnAi, lang: *u8, text: *u8, from: *u8, to: *u8) {
+    let f = kn_ai_parse(ai, text);
+    let name = kn_cat("book ", lang);
+    t_streq(kn_cat(name, ": intent"), f->name, "book_flight");
+    t_streq(kn_cat(name, ": from"), kn_frame_get(f, "from"), from);
+    t_streq(kn_cat(name, ": to"), kn_frame_get(f, "to"), to);
+    t_streq(kn_cat(name, ": date"), kn_frame_get(f, "date"), "2026-12-14");
+    kn_frame_free(f);
+}
+fn intent_is(ai: *KnAi, label: *u8, text: *u8, want: *u8) {
+    let f = kn_ai_parse(ai, text); t_streq(label, f->name, want); kn_frame_free(f);
+}
+fn has(l: *KnVec, level: int, part: *u8) -> bool { for (i in 0..l->len) { let m = kn_lint_at(l, i); if (m->level == level && kn_contains(m->msg, part)) { return true; } } return false; }
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13); kn_set_lang(KL_EN);
+    let d = t_domain("polyglot.knl"); if (d == null) { return 1; }
+    t_check("all eight languages are replied in", d->langs == 255);
+    let ai = kn_ai_train(d, kn_train_opts());
+    // booking: intent, two city slots (roles from the words around them) and a date, in every script
+    booking(ai, "en", "please book me a flight from Goa to Tokyo tomorrow", "Goa", "Tokyo");
+    booking(ai, "es", "necesito reservar un vuelo de Goa a Tokio mañana", "Goa", "Tokyo");
+    booking(ai, "de", "ich brauche einen Flug von Goa nach Tokio morgen", "Goa", "Tokyo");
+    booking(ai, "hi", "मुझे कल गोवा से टोक्यो की फ्लाइट चाहिए", "Goa", "Tokyo");
+    booking(ai, "zh", "我要订明天从果阿到东京的机票", "Goa", "Tokyo");
+    booking(ai, "ja", "明日ゴアから東京までの航空券を予約したい", "Goa", "Tokyo");
+    booking(ai, "ar", "أريد حجز رحلة من غوا إلى طوكيو غدا", "Goa", "Tokyo");
+    booking(ai, "ru", "мне нужен билет из Гоа в Токио завтра", "Goa", "Tokyo");
+    // the roles follow the words, not the order
+    let f = kn_ai_parse(ai, "quiero ir a París desde Londres mañana"); t_streq("es reversed order: from", kn_frame_get(f, "from"), "London"); t_streq("es reversed order: to", kn_frame_get(f, "to"), "Paris");
+    let f2 = kn_ai_parse(ai, "в Лондон из Парижа послезавтра"); t_streq("ru reversed order: from", kn_frame_get(f2, "from"), "Paris"); t_streq("ru reversed order: to", kn_frame_get(f2, "to"), "London");
+    // other intents, a flight number is a free-text slot in every language
+    intent_is(ai, "es status", "dime el estado del vuelo AI555", "check_status");
+    intent_is(ai, "de status", "ist Flug AI555 verspätet", "check_status");
+    intent_is(ai, "hi status", "फ्लाइट AI555 की स्थिति क्या है", "check_status");
+    intent_is(ai, "zh status", "航班AI555现在状态如何", "check_status");
+    intent_is(ai, "ja status", "AI555便の運航状況を知りたい", "check_status");
+    intent_is(ai, "ar status", "ما وضع الرحلة AI555", "check_status");
+    intent_is(ai, "ru status", "какой статус у рейса AI555", "check_status");
+    let fs = kn_ai_parse(ai, "航班AI555现在状态如何"); t_streq("zh flight number", kn_frame_get(fs, "flight_no"), "AI555");
+    intent_is(ai, "es greet", "hola buenas tardes", "greet"); intent_is(ai, "de greet", "guten Morgen", "greet"); intent_is(ai, "hi greet", "नमस्ते जी", "greet");
+    intent_is(ai, "zh greet", "你好呀", "greet"); intent_is(ai, "ja greet", "こんばんは", "greet"); intent_is(ai, "ar greet", "أهلا", "greet"); intent_is(ai, "ru greet", "добрый день", "greet");
+    intent_is(ai, "es thanks", "muchas gracias amigo", "thanks"); intent_is(ai, "de thanks", "danke schön", "thanks"); intent_is(ai, "ru thanks", "спасибо вам", "thanks"); intent_is(ai, "ja thanks", "ありがとうございました", "thanks");
+    let fo = kn_ai_parse(ai, "какой сегодня курс доллара"); t_check("ru unrelated is not a booking", !kn_eq(fo->name, "book_flight") && !kn_eq(fo->name, "check_status"));
+    let fo2 = kn_ai_parse(ai, "今日のニュースを教えて"); t_check("ja unrelated is not a booking", !kn_eq(fo2->name, "book_flight") && !kn_eq(fo2->name, "check_status"));
+    // replies come in the language of the question (template.xx), dates are said in that language
+    var dl = kn_dialog_new(ai);
+    t_check("es reply", kn_contains(kn_dialog_say(dl, "reserva un vuelo de Goa a Londres mañana"), "lunes, 14 de diciembre"));
+    t_check("de reply", kn_contains(kn_dialog_say(dl, "ich möchte von Goa nach Paris fliegen morgen"), "Montag, 14. Dezember"));
+    t_check("hi reply", kn_contains(kn_dialog_say(dl, "मुझे कल गोवा से लंदन जाना है"), "सोमवार"));
+    t_check("zh reply", kn_contains(kn_dialog_say(dl, "订一张明天从果阿到巴黎的机票"), "已预订"));
+    t_check("ja reply", kn_contains(kn_dialog_say(dl, "明日ゴアからパリまで予約して"), "予約しました"));
+    t_check("ar reply", kn_contains(kn_dialog_say(dl, "احجز رحلة من غوا إلى لندن غدا"), "تم الحجز"));
+    t_check("ru reply", kn_contains(kn_dialog_say(dl, "забронируй билет из Гоа в Париж завтра"), "Забронировано"));
+    t_check("en reply", kn_contains(kn_dialog_say(dl, "book a flight from Goa to Paris tomorrow"), "Booked"));
+    t_streq("status template (zh)", kn_dialog_say(dl, "航班ai555的状态是什么"), "航班AI555准点。");
+    t_streq("status template (de)", kn_dialog_say(dl, "wie ist der Status von Flug ai555"), "Flug AI555 ist pünktlich.");
+    // the learned generator (say.es / say.de) keeps its own spelling, accents and punctuation
+    let es = kn_dialog_say(dl, "reserva un vuelo de Goa a Tokio mañana"); t_check("es sentence: opening mark glued", kn_contains(es, "¡Reservado!") || kn_contains(es, "¡Reservado ") || !kn_contains(es, "¡ "));
+    let de = kn_dialog_say(dl, "ich möchte einen Flug von Goa nach Tokio morgen"); t_check("de sentence: nouns keep their capital", !kn_contains(de, " flug ") && !kn_contains(de, " montag"));
+    // a dialogue that asks in the language of the user: ask.es / ask.hi / ask.zh / ask.ja / ask.ar / ask.ru / ask.de
+    dl = kn_dialog_new(ai);
+    t_streq("ask.es to", kn_dialog_say(dl, "quiero un billete desde Goa mañana"), "¿A dónde quieres ir?");
+    t_check("es answer fills the slot and the booking is made", kn_contains(kn_dialog_say(dl, "París"), "Paris"));
+    dl = kn_dialog_new(ai);
+    t_streq("ask.hi date", kn_dialog_say(dl, "मुझे गोवा से लंदन जाना है"), "आप किस दिन यात्रा करना चाहते हैं?");
+    dl = kn_dialog_new(ai);
+    t_streq("ask.zh from", kn_dialog_say(dl, "订明天去东京的机票"), "您从哪里出发？");
+    dl = kn_dialog_new(ai);
+    t_streq("ask.ja date", kn_dialog_say(dl, "ゴアからパリまでの航空券を予約して"), "いつ出発しますか？");
+    dl = kn_dialog_new(ai);
+    t_streq("ask.ar to", kn_dialog_say(dl, "أريد تذكرة من غوا غدا"), "إلى أين تريد أن تذهب؟");
+    dl = kn_dialog_new(ai);
+    t_streq("ask.ru from", kn_dialog_say(dl, "мне нужен билет в Париж завтра"), "Откуда вы вылетаете?");
+    dl = kn_dialog_new(ai);
+    t_streq("ask.de date", kn_dialog_say(dl, "ich will von Goa nach Paris fliegen"), "An welchem Tag möchten Sie reisen?");
+    // the user changes language in the middle of a dialogue: the slots stay, the language of the replies follows
+    dl = kn_dialog_new(ai);
+    kn_dialog_say(dl, "book a flight from Goa to Tokyo");
+    t_check("the language switches with the user", kn_contains(kn_dialog_say(dl, "mañana"), "Reservado") || kn_contains(kn_dialog_say(dl, "mañana"), "reserv"));
+    // langs: restricts the reply languages; others fall back to the first one
+    let small = kn_domain_parse("domain small\nlangs: hi, en\nslot s: text\nintent greet\n  example: hello\n  example: hi\n  example: namaste\nact greet\n  template.en: Hello!\n  template.hi: नमस्ते!\n  template.es: Hola!\nact fallback\n  template: Sorry.\n");
+    t_check("small domain parses", small != null);
+    if (small != null) {
+        let sai = kn_ai_train(small, kn_train_opts());
+        t_streq("a listed language is answered in itself", kn_dialog_say(kn_dialog_new(sai), "hello"), "Hello!");
+        t_streq("a language that is not listed falls back to the first one of langs:", kn_dialog_say(kn_dialog_new(sai), "hola"), "नमस्ते!");
+        let sl = kn_domain_lint(small);
+        t_check("lint: wording for a language that is not in langs:", has(sl, 1, "act 'greet' has wording for es"));
+    }
+    // the linter understands the tags
+    let l = kn_domain_lint(d);
+    t_check("polyglot.knl is clean", kn_lint_count(l, 2) == 0 && kn_lint_count(l, 1) == 0);
+    for (i in 0..l->len) { if (kn_lint_at(l, i)->level >= 1) { println("   lint:", kn_lint_at(l, i)->msg); } }
+    let bad = kn_domain_parse("domain bad\nlangs: en, es, de\nslot a: text\nintent go\n  requires: a\n  ask.en a: What?\n  ask.es a: ¿Qué?\n  ask.ja a: 何？\n  example: go to [x](a)\n  example: go [y](a)\n  example: go now [z](a)\nact go\n  template.en: Going {a}.\n  template.es: Voy {a}.\nact fallback\n  template: No.\n");
+    t_check("bad parses", bad != null);
+    if (bad != null) {
+        let bl = kn_domain_lint(bad);
+        t_check("lint: act missing a language", has(bl, 1, "act 'go' has no wording for de"));
+        t_check("lint: ask for a language not in langs:", has(bl, 1, "'ask.ja a:'"));
+        t_check("lint: missing question in a language", has(bl, 0, "no question for slot 'a' in de"));
+    }
+    t_check("unknown language tag is refused", kn_domain_parse("domain x\nslot a: text\nintent go\n  ask.xx a: ?\n") == null);
+    t_check("unknown language in langs: is refused", kn_domain_parse("domain x\nlangs: en, fr\n") == null);
+    return t_done();
+}

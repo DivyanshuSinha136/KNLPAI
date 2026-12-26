@@ -1,0 +1,52 @@
+// templates, filters, conditionals, alternatives, the learned generator, and the dialogue manager
+import "common.kc";
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    let d = t_domain("travel.knl"); if (d == null) { return 1; }
+    let v = kn_vals_new(); kn_vals_set(v, "n", "21"); kn_vals_set(v, "d", "2027-03-05"); kn_vals_set(v, "t", "17:30"); kn_vals_set(v, "x", "apple");
+    t_streq("words/ordinal", kn_render(d, "{n:words} {n:ordw} {n:ord}", v), "Twenty-one twenty-first 21st");
+    t_streq("raw date", kn_render(d, "{d:raw}", v), "2027-03-05");
+    t_streq("date styles", kn_render(d, "{d:date3} | {d:date0}", v), "5 March 2027 | March 5th, 2027");
+    t_streq("a/an", kn_render(d, "I ate {x:a}.", v), "I ate an apple.");
+    t_streq("noun agreement", kn_render(d, "{n} {n:noun=person/people}", v), "21 people");
+    t_streq("conditional", kn_render(d, "A{if x} with {x}{end}{if !y} and no y{end}.", v), "A with apple and no y.");
+    t_streq("else", kn_render(d, "{if y}yes{else}no{end}", v), "No");
+    t_streq("nested", kn_render(d, "{if x}{if n}both{end}{end}", v), "Both");
+    t_streq("escapes", kn_render(d, "\\{x\\} costs {x}", v), "{x} costs apple");
+    t_streq("polish spacing and capitals", kn_polish("hello  there , world .  how are you ?"), "Hello there, world. How are you?");
+    // alternatives are stable for the same input and vary with the seed
+    kn_nlg_set_seed(0); let a0 = kn_render(d, "[red|green|blue|pink|gold]", v); let a0b = kn_render(d, "[red|green|blue|pink|gold]", v);
+    t_check("deterministic", kn_eq(a0, a0b));
+    var different = false; for (s in 1..8) { kn_nlg_set_seed(s); if (!kn_eq(kn_render(d, "[red|green|blue|pink|gold]", v), a0)) { different = true; } }
+    t_check("seed varies the choice", different);
+    kn_nlg_set_seed(0);
+    // act templates choose the template that uses the most slots
+    let bv = kn_vals_new(); kn_vals_set(bv, "from", "Delhi"); kn_vals_set(bv, "to", "Goa"); kn_vals_set(bv, "date", "2026-12-18"); kn_vals_set(bv, "time", "17:30");
+    let s1 = kn_nlg_say(d, "book_flight", bv);
+    t_check("mentions every slot", kn_contains(s1, "Delhi") && kn_contains(s1, "Goa") && kn_contains(s1, "Friday, December 18th") && kn_contains(s1, "5:30 PM"));
+    t_check("unknown act is an error", kn_nlg_say(d, "nope", bv) == null);
+    // the learned generator keeps every slot exactly once
+    let g = kn_gen_train(d);
+    for (s in 0..6) {
+        let out = kn_gen_say(g, d, "book_flight", bv, s);
+        t_check("learned sentence says the slots once", out != null && kn_contains(out, "Delhi") && kn_contains(out, "Goa") && kn_contains(out, "December 18th") && !kn_contains(strstr_(out, "Goa"), "Goa Goa"));
+    }
+    let nv = kn_vals_new(); kn_vals_set(nv, "from", "Mumbai"); kn_vals_set(nv, "to", "Tokyo"); kn_vals_set(nv, "date", "2027-02-11");
+    t_check("learned beam is deterministic", kn_eq(kn_gen_say(g, d, "book_flight", nv, 0), kn_gen_say(g, d, "book_flight", nv, 0)));
+    t_check("learned: unknown act", kn_gen_say(g, d, "greet_nobody", nv, 0) == null);
+    t_check("variants are distinct", kn_gen_variants(g, d, "book_flight", nv, 4)->len >= 3);
+    // dialogue: slot filling over turns, intent switch, out of scope
+    let ai = kn_ai_train(d, kn_train_opts()); let dl = kn_dialog_new(ai);
+    t_check("greeting", kn_contains(kn_dialog_say(dl, "hello"), "How can I help"));
+    t_streq("asks from", kn_dialog_say(dl, "i want to book a flight"), "Where will you be flying from?");
+    t_streq("asks to", kn_dialog_say(dl, "pune"), "Where would you like to go?");
+    t_streq("asks date", kn_dialog_say(dl, "goa"), "What day do you want to travel?");
+    let done = kn_dialog_say(dl, "next friday"); t_check("books", kn_contains(done, "Pune") && kn_contains(done, "Goa") && kn_contains(done, "December 18th"));
+    t_check("state reset after fulfilment", dl->intent < 0);
+    t_check("status", kn_contains(kn_dialog_say(dl, "what is the status of flight AI202"), "AI202"));
+    t_check("one utterance with everything", kn_contains(kn_dialog_say(dl, "book a flight from delhi to goa tomorrow"), "Delhi"));
+    t_check("out of scope", kn_contains(kn_dialog_say(dl, "what is the meaning of life"), "I can book flights"));
+    return t_done();
+}
+fn strstr_(h: *u8, n: *u8) -> *u8 { let i = strstr(h, n); if (i < 0) { return ""; } return h + i + 1; }

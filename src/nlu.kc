@@ -1,0 +1,295 @@
+// nlu.kc -- natural language understanding: text -> frame (intent, confidence, slots with normalized values, missing required slots).
+//
+//   let nlu = kn_nlu_train(domain, kn_train_opts());
+//   let f = kn_nlu_parse(nlu, "book 2 tickets from delhi to goa next friday");
+//   kn_frame_get(f, "to")  ->  "Goa";   kn_frame_get(f, "date")  ->  "2026-12-18";   f->missing
+//
+// Pipeline: tokenize -> entity candidates (numbers, dates, ... and the domain's entity types) -> intent classifier -> slot tagger
+// (BIO, Viterbi) -> slot values normalized from the tagged spans and the entity candidates -> a back-off that fills the one remaining
+// slot of a type from the one unused entity of that type.   Author: Divyanshu Sinha (MIT License)
+import "tagger.kc";
+
+struct KnTrainOpts { nf: int, nh: int, h: int, intent_epochs: int, tag_epochs: int, lr: float, aug: int, seed: int }
+struct KnSlotVal { slot: int, name: *u8, value: *u8, raw: *u8, start: int, end: int, conf: float, kind: int, src: int }
+struct KnFrame { text: *u8, intent: int, name: *u8, conf: float, nalt: int, alt: int[4], altconf: float[4], slots: *KnVec, missing: *KnVec, coverage: float, lang: int, lang_ev: int }
+struct KnNlu { dom: *KnDomain, im: *KnIntentModel, tg: *KnTagger, nf: int, nh: int, h: int, temp: float }
+
+var KN_FALLBACK: *u8 = "fallback";
+
+fn kn_train_opts() -> *KnTrainOpts {
+    let o = kn_alloc(sizeof(KnTrainOpts)) as *KnTrainOpts;
+    o->nf = 16384; o->nh = 65536; o->h = 32; o->intent_epochs = 60; o->tag_epochs = 25; o->lr = 0.2; o->aug = 3; o->seed = 1;
+    return o;
+}
+
+// ---------------------------------------------------------------- training data
+/// pools[slot] = surface strings for that slot (from the annotated examples and, for entity types, the gazetteer)
+fn kn_build_pools(d: *KnDomain) -> *KnVec {
+    let pools = kn_vec_new();
+    for (s in 0..d->slots->len) { kn_vec_push(pools, kn_vec_new() as int); }
+    for (ii in 0..d->intents->len) {
+        let it = kn_dom_intent(d, ii);
+        for (e in 0..it->ex->len) {
+            let ex = kn_dom_example(it, e);
+            for (k in 0..ex->nsp) { let pool = pools->p[ex->sp_slot[k]] as *KnVec; let sf = kn_dupn(ex->text + ex->sp_lo[k], ex->sp_hi[k] - ex->sp_lo[k]); if (kn_vec_find(pool, sf) < 0) { kn_vec_push(pool, sf as int); } else { kn_free(sf); } }
+        }
+    }
+    let g = d->gaz;
+    for (i in 0..g->map->cap) {
+        if (g->map->keys[i] == 0) { continue; }
+        var id = g->map->vals[i];
+        while (id >= 0) {
+            for (s in 0..d->slots->len) {
+                if (kn_dom_slot(d, s)->kind == g->kind->p[id]) { let pool = pools->p[s] as *KnVec; if (pool->len < 400 && kn_vec_find(pool, g->map->keys[i] as *u8) < 0) { kn_vec_push(pool, kn_dup(g->map->keys[i] as *u8) as int); } }
+            }
+            id = g->nxt->p[id];
+        }
+    }
+    return pools;
+}
+/// a copy of the example in which annotated spans are replaced by other surfaces of the same slot
+fn kn_aug_example(d: *KnDomain, ex: *KnExample, pools: *KnVec, rng: *KnRng) -> *KnExample {
+    let r = kn_alloc(sizeof(KnExample)) as *KnExample; r->intent = ex->intent; r->nsp = ex->nsp;
+    r->sp_lo = kn_alloc((ex->nsp + 1) * 8) as *int; r->sp_hi = kn_alloc((ex->nsp + 1) * 8) as *int; r->sp_slot = kn_alloc((ex->nsp + 1) * 8) as *int;
+    let sb = kn_sb_new(); var pos = 0;
+    for (k in 0..ex->nsp) {
+        kn_sb_n(sb, ex->text + pos, ex->sp_lo[k] - pos);
+        r->sp_lo[k] = sb->len; r->sp_slot[k] = ex->sp_slot[k];
+        let pool = pools->p[ex->sp_slot[k]] as *KnVec;
+        if (pool->len > 1 && kn_rng_f(rng) < 0.8) { kn_sb_s(sb, kn_vec_str(pool, kn_rng_below(rng, pool->len))); }
+        else { kn_sb_n(sb, ex->text + ex->sp_lo[k], ex->sp_hi[k] - ex->sp_lo[k]); }
+        r->sp_hi[k] = sb->len; pos = ex->sp_hi[k];
+    }
+    kn_sb_s(sb, ex->text + pos);
+    r->text = kn_sb_take(sb);
+    return r;
+}
+fn kn_example_labels(t: *KnToks, ex: *KnExample) -> *int {
+    let y = kn_alloc((t->n + 1) * 8) as *int;
+    for (k in 0..ex->nsp) {
+        var first = true;
+        for (i in 0..t->n) {
+            if (t->lo[i] < ex->sp_hi[k] && t->hi[i] > ex->sp_lo[k]) {
+                y[i] = first ? kn_tag_b(ex->sp_slot[k]) : kn_tag_i(ex->sp_slot[k]); first = false;
+            }
+        }
+    }
+    return y;
+}
+
+/// train the intent classifier and the slot tagger on the domain's examples
+fn kn_nlu_train(d: *KnDomain, o: *KnTrainOpts) -> *KnNlu {
+    if (d->intents->len == 0 || kn_domain_example_count(d) == 0) { kn_set_error("the domain has no intents with examples"); return null; }
+    let nlu = kn_alloc(sizeof(KnNlu)) as *KnNlu;
+    nlu->dom = d; nlu->nf = o->nf; nlu->nh = o->nh; nlu->h = o->h;
+    let rng = kn_rng(o->seed);
+    nlu->im = kn_im_new(o->nf, o->h, d->intents->len, rng);
+    nlu->tg = kn_tg_new(o->nh, d->slots->len);
+    let pools = kn_build_pools(d);
+    let X = kn_vec_new(); var ys = kn_vec_new();
+    let FS = kn_vec_new(); let GOLD = kn_vec_new();
+    for (ii in 0..d->intents->len) {
+        let it = kn_dom_intent(d, ii);
+        for (e in 0..it->ex->len) {
+            let ex0 = kn_dom_example(it, e);
+            if (ex0->skip != 0) { continue; }                 // held out (kn_eval)
+            for (v in 0..1 + o->aug) {
+                let ex = v == 0 ? ex0 : kn_aug_example(d, ex0, pools, rng);
+                if (v > 0 && ex0->nsp == 0) { break; }            // nothing to vary
+                let t = kn_tokenize(ex->text); let all = kn_extract_all(t, d->gaz); let res = kn_resolve(t, all);
+                kn_vec_push(X, kn_intent_feats(d, t, res, o->nf) as int); kn_vec_push(ys, ii);
+                if (v == 0) { kn_im_mark_seen(nlu->im, d, t, res); }
+                kn_vec_push(FS, kn_tag_features(d, t, all, o->nh) as int);
+                kn_vec_push(GOLD, kn_example_labels(t, ex) as int);
+            }
+        }
+    }
+    let Y = kn_alloc((ys->len + 1) * 8) as *int; for (i in 0..ys->len) { Y[i] = ys->p[i]; }
+    if (kn_verbose != 0) { println(f"training on {X->len} utterances ({kn_domain_example_count(d)} written by hand), {d->intents->len} intents, {d->slots->len} slots"); }
+    kn_im_train(nlu->im, X, Y, o->intent_epochs, o->lr, rng);
+    kn_tg_train(nlu->tg, FS, GOLD, o->tag_epochs, rng);
+    return nlu;
+}
+
+// ---------------------------------------------------------------- frames
+fn kn_frame_new(text: *u8) -> *KnFrame {
+    let f = kn_alloc(sizeof(KnFrame)) as *KnFrame;
+    f->text = kn_dup(text); f->intent = -1; f->name = KN_FALLBACK; f->slots = kn_vec_new(); f->missing = kn_vec_new(); f->coverage = 1.0;
+    return f;
+}
+fn kn_frame_free(f: *KnFrame) {
+    if (f == null) { return; }
+    for (i in 0..f->slots->len) { let s = f->slots->p[i] as *KnSlotVal; kn_free(s->value); kn_free(s->raw); kn_free(s as *u8); }
+    kn_vec_free(f->slots); kn_vec_free_deep(f->missing); kn_free(f->text); kn_free(f as *u8);
+}
+fn kn_frame_slot(f: *KnFrame, i: int) -> *KnSlotVal { return f->slots->p[i] as *KnSlotVal; }
+/// the first value of the slot `name`, or null
+fn kn_frame_get(f: *KnFrame, name: *u8) -> *u8 {
+    for (i in 0..f->slots->len) { let s = kn_frame_slot(f, i); if (kn_eq(s->name, name)) { return s->value; } }
+    return null;
+}
+fn kn_frame_has(f: *KnFrame, name: *u8) -> bool { return kn_frame_get(f, name) != null; }
+/// every value of a multi slot
+fn kn_frame_all(f: *KnFrame, name: *u8) -> *KnVec {
+    let v = kn_vec_new();
+    for (i in 0..f->slots->len) { let s = kn_frame_slot(f, i); if (kn_eq(s->name, name)) { kn_vec_push(v, s->value as int); } }
+    return v;
+}
+fn kn_frame_add(f: *KnFrame, d: *KnDomain, slot: int, value: *u8, raw: *u8, start: int, end: int, conf: float, kind: int, src: int) {
+    let s = kn_alloc(sizeof(KnSlotVal)) as *KnSlotVal;
+    s->slot = slot; s->name = kn_dom_slot(d, slot)->name; s->value = kn_dup(value); s->raw = kn_dup(raw); s->start = start; s->end = end; s->conf = conf; s->kind = kind; s->src = src;
+    kn_vec_push(f->slots, s as int);
+}
+fn kn_frame_overlaps(f: *KnFrame, lo: int, hi: int) -> bool {
+    for (i in 0..f->slots->len) { let s = kn_frame_slot(f, i); if (s->start < hi && s->end > lo) { return true; } }
+    return false;
+}
+fn kn_frame_filled(f: *KnFrame, slot: int) -> bool { for (i in 0..f->slots->len) { if (kn_frame_slot(f, i)->slot == slot) { return true; } } return false; }
+
+fn kn_json_str(sb: *KnSb, s: *u8) {
+    kn_sb_c(sb, '"');
+    for (i in 0..strlen(s)) {
+        let c = s[i] as int;
+        if (c == '"') { kn_sb_s(sb, "\\\""); } else if (c == '\\') { kn_sb_s(sb, "\\\\"); } else if (c == '\n') { kn_sb_s(sb, "\\n"); } else if (c == '\t') { kn_sb_s(sb, "\\t"); } else if (c == '\r') { kn_sb_s(sb, "\\r"); }
+        else if (c < 32) { kn_sb_s(sb, sprintf("\\u%04x", c)); } else { kn_sb_c(sb, c); }
+    }
+    kn_sb_c(sb, '"');
+}
+/// {"text":..,"intent":..,"confidence":..,"slots":{..},"entities":[..],"missing":[..],"alternatives":[..]}
+fn kn_frame_json(d: *KnDomain, f: *KnFrame) -> *u8 {
+    let sb = kn_sb_new();
+    kn_sb_s(sb, "{\"text\":"); kn_json_str(sb, f->text);
+    kn_sb_s(sb, ",\"intent\":"); kn_json_str(sb, f->name);
+    kn_sb_s(sb, ",\"confidence\":"); kn_sb_f(sb, f->conf, 3);
+    kn_sb_s(sb, ",\"slots\":{");
+    for (i in 0..f->slots->len) {
+        let s = kn_frame_slot(f, i);
+        if (i > 0) { kn_sb_c(sb, ','); }
+        kn_json_str(sb, s->name); kn_sb_c(sb, ':'); kn_json_str(sb, s->value);
+    }
+    kn_sb_s(sb, "},\"entities\":[");
+    for (i in 0..f->slots->len) {
+        let s = kn_frame_slot(f, i);
+        if (i > 0) { kn_sb_c(sb, ','); }
+        kn_sb_s(sb, "{\"slot\":"); kn_json_str(sb, s->name); kn_sb_s(sb, ",\"type\":"); kn_json_str(sb, kn_kind_label(d, s->kind));
+        kn_sb_s(sb, ",\"value\":"); kn_json_str(sb, s->value); kn_sb_s(sb, ",\"text\":"); kn_json_str(sb, s->raw);
+        kn_sb_s(sb, ",\"start\":"); kn_sb_i(sb, s->start); kn_sb_s(sb, ",\"end\":"); kn_sb_i(sb, s->end);
+        kn_sb_s(sb, ",\"confidence\":"); kn_sb_f(sb, s->conf, 2); kn_sb_c(sb, '}');
+    }
+    kn_sb_s(sb, "],\"missing\":[");
+    for (i in 0..f->missing->len) { if (i > 0) { kn_sb_c(sb, ','); } kn_json_str(sb, kn_vec_str(f->missing, i)); }
+    kn_sb_s(sb, "],\"alternatives\":[");
+    for (i in 0..f->nalt) { if (i > 0) { kn_sb_c(sb, ','); } kn_sb_s(sb, "{\"intent\":"); kn_json_str(sb, kn_dom_intent(d, f->alt[i])->name); kn_sb_s(sb, ",\"confidence\":"); kn_sb_f(sb, f->altconf[i], 3); kn_sb_c(sb, '}'); }
+    kn_sb_s(sb, "]}");
+    return kn_sb_take(sb);
+}
+
+// ---------------------------------------------------------------- parsing
+fn kn_trim_punct(s: *u8) -> *u8 {
+    var a = 0; var b = strlen(s);
+    while (a < b && (kn_isspace(s[a]) || s[a] == ',' || s[a] == '.' || s[a] == '!' || s[a] == '?' || s[a] == ';')) { a++; }
+    while (b > a && (kn_isspace(s[b - 1]) || s[b - 1] == ',' || s[b - 1] == '.' || s[b - 1] == '!' || s[b - 1] == '?' || s[b - 1] == ';')) { b--; }
+    return kn_dupn(s + a, b - a);
+}
+/// the entity candidate of kind `kind` that overlaps tokens [lo, hi) the most (null when none)
+fn kn_best_entity(all: *KnVec, kind: int, lo: int, hi: int) -> *KnEnt {
+    var best: *KnEnt = null; var bo = 0;
+    for (k in 0..all->len) {
+        let e = kn_ent_at(all, k);
+        if (e->kind != kind) { continue; }
+        let a = kn_max(e->lo, lo); let b = kn_min(e->hi, hi);
+        if (b <= a) { continue; }
+        let ov = (b - a) * 100 + (e->hi - e->lo);
+        if (ov > bo || (ov == bo && best != null && e->score > best->score)) { bo = ov; best = e; }
+    }
+    return best;
+}
+
+/// temperature scaling of a probability vector: p_i^(1/T), renormalized (the same as dividing the logits by T); T <= 0 or 1 changes nothing
+fn kn_temper(p: *float, c: int, temp: float) {
+    if (temp <= 0.0 || (temp > 0.999 && temp < 1.001)) { return; }
+    var sum = 0.0; for (k in 0..c) { p[k] = exp(log(p[k] + 0.0000000001) / temp); sum += p[k]; }
+    for (k in 0..c) { p[k] = p[k] / sum; }
+}
+fn kn_nlu_intent_scores(nlu: *KnNlu, t: *KnToks, res: *KnVec, probs: *float) -> float {
+    let d = nlu->dom; let m = nlu->im;
+    let feats = kn_intent_feats(d, t, res, nlu->nf);
+    let x = kn_alloc(m->h * 8) as *float; let z = kn_alloc(m->h * 8) as *float;
+    kn_im_forward(m, feats, x, z, probs);
+    kn_free(x as *u8); kn_free(z as *u8); kn_vec_free(feats);
+    kn_temper(probs, m->c, nlu->temp);
+    return kn_intent_coverage(m, d, t, res);
+}
+
+/// parse; with `forced` >= 0 the intent is not predicted but assumed (used by dialogues that wait for an answer)
+fn kn_nlu_parse_with(nlu: *KnNlu, text: *u8, forced: int) -> *KnFrame {
+    let d = nlu->dom; let f = kn_frame_new(text);
+    let det = kn_detect_lang(text); f->lang_ev = kn_detect_evidence; f->lang = det;
+    let t = kn_tokenize_lang(text, det); let all = kn_extract_all(t, d->gaz); let res = kn_resolve(t, all);
+    let c = d->intents->len;
+    let probs = kn_alloc(c * 8 + 8) as *float;
+    let cov = kn_nlu_intent_scores(nlu, t, res, probs);
+    f->coverage = cov;
+    // the best four intents
+    let used = kn_alloc(c * 8 + 8) as *int;
+    for (a in 0..kn_min(4, c)) {
+        var bi = -1; for (k in 0..c) { if (used[k] == 0 && (bi < 0 || probs[k] > probs[bi])) { bi = k; } }
+        used[bi] = 1; f->alt[a] = bi; f->altconf[a] = probs[bi] * (0.6 + 0.4 * cov); f->nalt = a + 1;
+    }
+    kn_free(used as *u8);
+    if (forced >= 0) { f->intent = forced; f->conf = 1.0; }
+    else { f->intent = f->alt[0]; f->conf = f->altconf[0]; if (f->conf < d->threshold) { f->intent = -1; } }
+    kn_free(probs as *u8);
+    if (f->intent >= 0) { f->name = kn_dom_intent(d, f->intent)->name; }
+    // slots
+    let it: *KnIntent = f->intent >= 0 ? kn_dom_intent(d, f->intent) : null;
+    if (it != null || forced < 0) {
+        let fs = kn_tag_features(d, t, all, nlu->nh);
+        let lab = kn_tg_decode(nlu->tg, fs);
+        var i = 0;
+        while (i < t->n) {
+            if (lab[i] == 0) { i++; continue; }
+            let slot = kn_tag_slot(lab[i]); var j = i + 1;
+            while (j < t->n && kn_tag_is_i(lab[j]) && kn_tag_slot(lab[j]) == slot) { j++; }
+            let sl = kn_dom_slot(d, slot);
+            if (it == null || kn_intent_allows(it, slot) || (it->req->len == 0 && it->opt->len == 0)) {
+                if (sl->multi != 0 || !kn_frame_filled(f, slot)) {
+                    let span = kn_toks_span(t, i, j);
+                    if (sl->kind == KN_E_TEXT) {
+                        let v = kn_trim_punct(span);
+                        if (strlen(v) > 0) { kn_frame_add(f, d, slot, v, span, t->lo[i], t->hi[j - 1], 0.75, sl->kind, 0); }
+                        kn_free(v);
+                    } else {
+                        let e = kn_best_entity(all, sl->kind, i, j);
+                        if (e != null) { let rw = kn_dupn(t->src + e->start, e->end - e->start); kn_frame_add(f, d, slot, e->val, rw, e->start, e->end, e->score, sl->kind, 0); kn_free(rw); }
+                    }
+                    kn_free(span);
+                }
+            }
+            i = j;
+        }
+        kn_free(lab as *u8); kn_tag_features_free(fs);
+        // back-off: an unused entity of the kind of an unfilled slot, when there is exactly one of each
+        if (it != null) {
+            let allowed = kn_vec_new();
+            for (a in 0..it->req->len) { kn_vec_push(allowed, it->req->p[a]); }
+            for (a in 0..it->opt->len) { kn_vec_push(allowed, it->opt->p[a]); }
+            for (k in 0..res->len) {
+                let e = kn_ent_at(res, k);
+                if (e->kind == KN_E_TEXT || kn_frame_overlaps(f, e->start, e->end)) { continue; }
+                var target = -1; var cnt = 0;
+                for (a in 0..allowed->len) { let s = allowed->p[a]; if (kn_dom_slot(d, s)->kind == e->kind && !kn_frame_filled(f, s)) { target = s; cnt++; } }
+                var same = 0; for (q in 0..res->len) { let o = kn_ent_at(res, q); if (o->kind == e->kind && !kn_frame_overlaps(f, o->start, o->end)) { same++; } }
+                if (cnt == 1 && same == 1 && e->score >= 0.6) { let span = kn_toks_span(t, e->lo, e->hi); kn_frame_add(f, d, target, e->val, span, e->start, e->end, e->score * 0.8, e->kind, 1); kn_free(span); }
+            }
+            kn_vec_free(allowed);
+        }
+        // order by position
+        var sw = true;
+        while (sw) { sw = false; for (a in 1..f->slots->len) { if (kn_frame_slot(f, a - 1)->start > kn_frame_slot(f, a)->start) { let x = f->slots->p[a]; f->slots->p[a] = f->slots->p[a - 1]; f->slots->p[a - 1] = x; sw = true; } } }
+        if (it != null) { for (a in 0..it->req->len) { if (!kn_frame_filled(f, it->req->p[a])) { kn_vec_push(f->missing, kn_dup(kn_dom_slot(d, it->req->p[a])->name) as int); } } }
+    }
+    kn_ents_free(all); kn_vec_free(res); kn_toks_free(t);
+    return f;
+}
+fn kn_nlu_parse(nlu: *KnNlu, text: *u8) -> *KnFrame { return kn_nlu_parse_with(nlu, text, -1); }

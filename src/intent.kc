@@ -1,0 +1,170 @@
+// intent.kc -- the intent classifier: hashed word / bigram / character n-gram features (entities replaced by placeholders such as <date>)
+// -> embedding bag -> tanh layer -> softmax, trained online with Adagrad.  A sparse, fastText-like model: training takes seconds on a CPU.
+// Author: Divyanshu Sinha (MIT License)
+import "domain.kc";
+
+struct KnIntentModel { nf: int, h: int, c: int, e: *f32, w1: *f32, b1: *f32, w2: *f32, b2: *f32, seen: *u8 }
+
+var kn_verbose: int;
+fn kn_set_verbose(v: int) { kn_verbose = v; }
+
+fn kn_kind_label(d: *KnDomain, kind: int) -> *u8 {
+    if (kind >= KN_E_CUSTOM) { let k = kind - KN_E_CUSTOM; if (k < d->etypes->len) { return kn_dom_etype(d, k)->name; } }
+    return kn_kind_name(kind);
+}
+/// "2026-12-13" -> "0000-00-00": numbers keep their shape, not their value
+fn kn_norm_tok(s: *u8, kind: int) -> *u8 {
+    if (kind != KN_T_NUM) { return kn_dup(s); }
+    let r = kn_dup(s); for (i in 0..strlen(r)) { if (kn_isdig(r[i])) { r[i] = '0'; } } return r;
+}
+
+/// the feature indices (hashed, < nf) of an utterance.  `res` is the resolved, non-overlapping entity list.
+fn kn_intent_feats(d: *KnDomain, t: *KnToks, res: *KnVec, nf: int) -> *KnVec {
+    let out = kn_vec_new();
+    let units = kn_vec_new(); let isw = kn_vec_new();       // unit text, and whether it is a plain word (for character n-grams)
+    var i = 0; var ei = 0;
+    while (i < t->n) {
+        while (ei < res->len && kn_ent_at(res, ei)->hi <= i) { ei++; }
+        if (ei < res->len && kn_ent_at(res, ei)->lo == i) {
+            let e = kn_ent_at(res, ei);
+            kn_vec_push(units, kn_wrap("<", kn_kind_label(d, e->kind), ">") as int); kn_vec_push(isw, 0);
+            i = e->hi; continue;
+        }
+        if (t->kind[i] == KN_T_PUNCT && !kn_eq(kn_tok(t, i), "?")) { i++; continue; }
+        kn_vec_push(units, kn_norm_tok(kn_tok(t, i), t->kind[i]) as int); kn_vec_push(isw, t->kind[i] == KN_T_WORD ? 1 : 0);
+        i++;
+    }
+    let h0 = kn_hash("w:"); let hb = kn_hash("b:"); let hc = kn_hash("c:"); let hf = kn_hash("f:"); let ht = kn_hash("t:");
+    var prev = "<s>"; var prev2 = "<s>";
+    for (u in 0..units->len) {
+        let w = kn_vec_str(units, u);
+        kn_vec_push(out, (kn_hash2(h0, w) % nf));
+        kn_vec_push(out, (kn_hash2(kn_hash2(kn_hash2(hb, prev), "_"), w) % nf));
+        if (u >= 1) { kn_vec_push(out, (kn_hash2(kn_hash2(kn_hash2(kn_hash2(ht, prev2), prev), "_"), w) % nf)); }
+        if (u == 0) { kn_vec_push(out, (kn_hash2(hf, w) % nf)); }
+        // character n-grams are of code points (a Cyrillic or Devanagari letter is one unit, not two or three bytes); Chinese and Japanese words of
+        // two characters already have them, every other word needs four
+        var cpn = 0; var cl = 0; if (isw->p[u] != 0) { cpn = kn_utf8_count(w); var c0 = 0; kn_utf8_next(w, 0, &c0); cl = kn_cp_class(c0); }
+        if (isw->p[u] != 0 && (cpn >= 4 || (cpn >= 2 && (cl == KC_HAN || cl == KC_HIRA || cl == KC_KATA)))) {
+            let pw = kn_wrap("<", w, ">"); let g3 = kn_vec_new(); let g4 = kn_vec_new(); kn_cp_grams(pw, 3, g3); kn_cp_grams(pw, 4, g4);
+            for (a in 0..g3->len) { kn_vec_push(out, (kn_hash2(hc, kn_vec_str(g3, a)) % nf)); }
+            for (a in 0..g4->len) { kn_vec_push(out, (kn_hash2(kn_hash2(hc, "4"), kn_vec_str(g4, a)) % nf)); }
+            kn_vec_free_deep(g3); kn_vec_free_deep(g4); kn_free(pw);
+        }
+        prev2 = prev; prev = w;
+    }
+    kn_vec_push(out, (kn_hash2(kn_hash2(hb, prev), "_</s>") % nf));
+    kn_vec_free_deep(units); kn_vec_free(isw);
+    return out;
+}
+/// how many of the known-word features of this utterance were seen in training (0..1)
+fn kn_intent_coverage(m: *KnIntentModel, d: *KnDomain, t: *KnToks, res: *KnVec) -> float {
+    var words = 0; var known = 0; let h0 = kn_hash("w:");
+    var ei = 0; var i = 0;
+    while (i < t->n) {
+        while (ei < res->len && kn_ent_at(res, ei)->hi <= i) { ei++; }
+        if (ei < res->len && kn_ent_at(res, ei)->lo == i) { i = kn_ent_at(res, ei)->hi; continue; }
+        if (t->kind[i] == KN_T_WORD) {
+            words++;
+            let b = kn_hash2(h0, kn_tok(t, i)) % m->nf;
+            if (m->seen[b / 8] & (1 << (b % 8)) != 0) { known++; }
+        }
+        i++;
+    }
+    if (words == 0) { return 1.0; }
+    return known as float / words as float;
+}
+
+fn kn_im_new(nf: int, h: int, c: int, rng: *KnRng) -> *KnIntentModel {
+    let m = kn_alloc(sizeof(KnIntentModel)) as *KnIntentModel;
+    m->nf = nf; m->h = h; m->c = c;
+    m->e = kn_alloc(nf * h * 4) as *f32; m->w1 = kn_alloc(h * h * 4) as *f32; m->b1 = kn_alloc(h * 4) as *f32; m->w2 = kn_alloc(c * h * 4) as *f32; m->b2 = kn_alloc(c * 4) as *f32;
+    m->seen = kn_alloc(nf / 8 + 1);
+    for (i in 0..nf * h) { m->e[i] = kn_rng_normal(rng) * 0.1; }
+    let s1 = 1.0 / sqrt(h as float);
+    for (i in 0..h * h) { m->w1[i] = kn_rng_normal(rng) * s1; }
+    for (i in 0..c * h) { m->w2[i] = kn_rng_normal(rng) * s1; }
+    return m;
+}
+fn kn_im_free(m: *KnIntentModel) { if (m == null) { return; } kn_free(m->e as *u8); kn_free(m->w1 as *u8); kn_free(m->b1 as *u8); kn_free(m->w2 as *u8); kn_free(m->b2 as *u8); kn_free(m->seen); kn_free(m as *u8); }
+
+/// x = mean of the embeddings of the features, z = tanh(W1 x + b1), logits = W2 z + b2.  x, z: h floats; logits: c floats.
+fn kn_im_forward(m: *KnIntentModel, feats: *KnVec, x: *float, z: *float, p: *float) {
+    let h = m->h; let c = m->c;
+    for (j in 0..h) { x[j] = 0.0; }
+    for (k in 0..feats->len) { let row = feats->p[k] * h; for (j in 0..h) { x[j] += m->e[row + j]; } }
+    if (feats->len > 0) { let s = 1.0 / feats->len as float; for (j in 0..h) { x[j] = x[j] * s; } }
+    for (j in 0..h) { var a = m->b1[j]; let row = j * h; for (q in 0..h) { a += m->w1[row + q] * x[q]; } z[j] = tanh_(a); }
+    var mx = -1000000000.0;
+    for (k in 0..c) { var a = m->b2[k]; let row = k * h; for (j in 0..h) { a += m->w2[row + j] * z[j]; } p[k] = a; if (a > mx) { mx = a; } }
+    var s = 0.0;
+    for (k in 0..c) { p[k] = exp(p[k] - mx); s += p[k]; }
+    for (k in 0..c) { p[k] = p[k] / s; }
+}
+fn tanh_(a: float) -> float {
+    if (a > 20.0) { return 1.0; } if (a < -20.0) { return -1.0; }
+    let e = exp(2.0 * a); return (e - 1.0) / (e + 1.0);
+}
+
+/// train on feature lists X[i] with labels Y[i].  Adagrad, feature dropout, shuffled epochs.  Returns the final training accuracy.
+fn kn_im_train(m: *KnIntentModel, X: *KnVec, Y: *int, epochs: int, lr: float, rng: *KnRng) -> float {
+    let n = X->len; let h = m->h; let c = m->c;
+    let ge = kn_alloc(m->nf * h * 4) as *f32; let gw1 = kn_alloc(h * h * 4) as *f32; let gb1 = kn_alloc(h * 4) as *f32; let gw2 = kn_alloc(c * h * 4) as *f32; let gb2 = kn_alloc(c * 4) as *f32;
+    let order = kn_alloc(n * 8) as *int; for (i in 0..n) { order[i] = i; }
+    let x = kn_alloc(h * 8) as *float; let z = kn_alloc(h * 8) as *float; let p = kn_alloc(c * 8) as *float;
+    let dz = kn_alloc(h * 8) as *float; let dx = kn_alloc(h * 8) as *float; let dpre = kn_alloc(h * 8) as *float;
+    let kept = kn_vec_new();
+    var acc = 0.0;
+    for (ep in 0..epochs) {
+        kn_shuffle(rng, order, n);
+        var loss = 0.0; var right = 0;
+        for (oi in 0..n) {
+            let i = order[oi]; let feats = X->p[i] as *KnVec; let y = Y[i];
+            kept->len = 0;
+            for (k in 0..feats->len) { if (kn_rng_f(rng) >= 0.1 || feats->len < 4) { kn_vec_push(kept, feats->p[k]); } }
+            if (kept->len == 0) { kn_vec_push(kept, feats->p[0]); }
+            kn_im_forward(m, kept, x, z, p);
+            var best = 0; for (k in 1..c) { if (p[k] > p[best]) { best = k; } }
+            if (best == y) { right++; }
+            loss = loss - log(p[y] + 0.000000001);
+            // backward
+            for (j in 0..h) { dz[j] = 0.0; }
+            for (k in 0..c) {
+                let g = p[k] - (k == y ? 1.0 : 0.0); let row = k * h;
+                for (j in 0..h) {
+                    dz[j] += m->w2[row + j] * g;
+                    let gg = g * z[j]; gw2[row + j] += gg * gg; m->w2[row + j] -= lr * gg / sqrt(gw2[row + j] + 0.00000001);
+                }
+                gb2[k] += g * g; m->b2[k] -= lr * g / sqrt(gb2[k] + 0.00000001);
+            }
+            for (j in 0..h) { dpre[j] = dz[j] * (1.0 - z[j] * z[j]); dx[j] = 0.0; }
+            for (j in 0..h) {
+                let row = j * h; let g = dpre[j];
+                for (q in 0..h) {
+                    dx[q] += m->w1[row + q] * g;
+                    let gg = g * x[q]; gw1[row + q] += gg * gg; m->w1[row + q] -= lr * gg / sqrt(gw1[row + q] + 0.00000001);
+                }
+                gb1[j] += g * g; m->b1[j] -= lr * g / sqrt(gb1[j] + 0.00000001);
+            }
+            let inv = 1.0 / kept->len as float;
+            for (k in 0..kept->len) {
+                let row = kept->p[k] * h;
+                for (j in 0..h) { let gg = dx[j] * inv; ge[row + j] += gg * gg; m->e[row + j] -= lr * gg / sqrt(ge[row + j] + 0.00000001); }
+            }
+        }
+        acc = right as float / n as float;
+        if (kn_verbose != 0 && (ep % 10 == 9 || ep == epochs - 1)) { println(f"  intent epoch {ep + 1}: loss {loss / n as float}, accuracy {acc}"); }
+    }
+    kn_free(ge as *u8); kn_free(gw1 as *u8); kn_free(gb1 as *u8); kn_free(gw2 as *u8); kn_free(gb2 as *u8); kn_free(order as *u8);
+    kn_free(x as *u8); kn_free(z as *u8); kn_free(p as *u8); kn_free(dz as *u8); kn_free(dx as *u8); kn_free(dpre as *u8); kn_vec_free(kept);
+    return acc;
+}
+fn kn_im_mark_seen(m: *KnIntentModel, d: *KnDomain, t: *KnToks, res: *KnVec) {
+    let h0 = kn_hash("w:"); var ei = 0; var i = 0;
+    while (i < t->n) {
+        while (ei < res->len && kn_ent_at(res, ei)->hi <= i) { ei++; }
+        if (ei < res->len && kn_ent_at(res, ei)->lo == i) { i = kn_ent_at(res, ei)->hi; continue; }
+        if (t->kind[i] == KN_T_WORD) { let b = kn_hash2(h0, kn_tok(t, i)) % m->nf; m->seen[b / 8] = m->seen[b / 8] | (1 << (b % 8)); }
+        i++;
+    }
+}

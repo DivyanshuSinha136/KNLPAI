@@ -1,0 +1,73 @@
+// tokenizer, calendar and entity extraction.  "today" is fixed to Sunday 2026-12-13.
+import "common.kc";
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13); kn_set_date_order(1);
+    // tokenizer
+    let t = kn_tokenize("Mail a.b@c.org or call +91 98765 43210 at 5:30 p.m. for $1,200.50!");
+    t_streq("email token", kn_tok(t, 1), "a.b@c.org"); t_check("email kind", t->kind[1] == KN_T_EMAIL);
+    t_check("phone token", t->kind[4] == KN_T_PHONE); t_streq("a.m./p.m. token", kn_tok(t, 7), "pm");
+    t_streq("thousands number stays whole", kn_tok(t, 10), "1,200.50");
+    // numbers
+    t_streq("digits", t_ent("book 12 seats", KN_E_NUMBER), "12");
+    t_streq("words", t_ent("for twenty five people", KN_E_NUMBER), "25");
+    t_streq("hundred and", t_ent("one hundred and five", KN_E_NUMBER), "105");
+    t_streq("thousand words", t_ent("two thousand twenty six", KN_E_NUMBER), "2026");
+    t_streq("lakh", t_ent("2.5 lakh", KN_E_NUMBER), "250000");
+    t_streq("k suffix", t_ent("about 3k", KN_E_NUMBER), "3000");
+    t_streq("hyphenated", t_ent("forty-two", KN_E_NUMBER), "42");
+    t_streq("a dozen", t_ent("a dozen eggs", KN_E_NUMBER), "12");
+    t_streq("ordinal digits", t_ent("the 21st", KN_E_ORDINAL), "21");
+    t_streq("ordinal words", t_ent("twenty first", KN_E_ORDINAL), "21");
+    // money, percent, duration
+    t_streq("dollar sign", t_ent("it costs $20", KN_E_MONEY), "20 USD");
+    t_streq("rupee symbol", t_ent("pay ₹1,200", KN_E_MONEY), "1200 INR");
+    t_streq("rupees word", t_ent("500 rupees", KN_E_MONEY), "500 INR");
+    t_streq("percent", t_ent("15% off", KN_E_PERCENT), "15%");
+    t_streq("duration", t_ent("wait 2 hours and 30 minutes", KN_E_DURATION), "PT2H30M");
+    t_streq("an hour", t_ent("in an hour", KN_E_DURATION), "PT1H");
+    // times
+    t_streq("5pm", t_ent("at 5pm", KN_E_TIME), "17:00");
+    t_streq("10:30 pm", t_ent("10:30 pm", KN_E_TIME), "22:30");
+    t_streq("17:45", t_ent("leave at 17:45", KN_E_TIME), "17:45");
+    t_streq("noon", t_ent("around noon", KN_E_TIME), "12:00");
+    t_streq("half past six", t_ent("half past six in the evening", KN_E_TIME), "18:30");
+    t_streq("7 in the morning", t_ent("7 in the morning", KN_E_TIME), "07:00");
+    // dates
+    t_streq("tomorrow", t_ent("tomorrow", KN_E_DATE), "2026-12-14");
+    t_streq("yesterday", t_ent("yesterday", KN_E_DATE), "2026-12-12");
+    t_streq("day after tomorrow", t_ent("the day after tomorrow", KN_E_DATE), "2026-12-15");
+    t_streq("weekday", t_ent("on monday", KN_E_DATE), "2026-12-14");
+    t_streq("next friday", t_ent("next friday", KN_E_DATE), "2026-12-18");
+    t_streq("last monday", t_ent("last monday", KN_E_DATE), "2026-12-07");
+    t_streq("march 5th 2027", t_ent("march 5th 2027", KN_E_DATE), "2027-03-05");
+    t_streq("5th of march (next one)", t_ent("5th of march", KN_E_DATE), "2027-03-05");
+    t_streq("iso", t_ent("2027-01-20", KN_E_DATE), "2027-01-20");
+    t_streq("dmy", t_ent("13/12/2026", KN_E_DATE), "2026-12-13");
+    t_streq("in 3 weeks", t_ent("in 3 weeks", KN_E_DATE), "2027-01-03");
+    t_streq("2 days ago", t_ent("2 days ago", KN_E_DATE), "2026-12-11");
+    t_streq("month clamp", t_ent("in 2 months", KN_E_DATE), "2027-02-13");
+    kn_set_date_order(0);
+    t_streq("mdy", t_ent("12/13/2026", KN_E_DATE), "2026-12-13");
+    kn_set_date_order(1);
+    t_check("may the verb is not a date", t_ent("you may go", KN_E_DATE) == null);
+    // contact details
+    t_streq("email", t_ent("write to Jo@Mail.com now", KN_E_EMAIL), "jo@mail.com");
+    t_streq("url", t_ent("see https://x.org/a?b=1.", KN_E_URL), "https://x.org/a?b=1");
+    t_streq("phone", t_ent("call +91 98765 43210", KN_E_PHONE), "+919876543210");
+    // calendar and verbalizers
+    t_streq("say date", kn_say_date("2027-03-05", 1), "Friday, March 5th, 2027");
+    t_streq("say time", kn_say_time("17:30", 0), "5:30 PM");
+    t_streq("say money", kn_say_money("1200 USD"), "$1,200");
+    t_streq("say duration", kn_say_duration("PT2H30M"), "2 hours 30 minutes");
+    t_streq("words", kn_num_to_words(2026), "two thousand twenty-six");
+    t_streq("ordinal", kn_ordinal(112), "112th");
+    t_check("weekday", kn_weekday(kn_days_from_civil(2026, 12, 13)) == 6);
+    // gazetteer: synonyms, multi-word forms, plural and a misspelling
+    let g = kn_gaz_new(); kn_gaz_add(g, KN_E_CUSTOM, "Delhi", "new delhi"); kn_gaz_add(g, KN_E_CUSTOM, "Delhi", "dilli"); kn_gaz_add(g, KN_E_CUSTOM, "Mumbai", "mumbai");
+    let t2 = kn_tokenize("from new delhi to mumbay"); let all = kn_extract_all(t2, g); let res = kn_resolve(t2, all);
+    t_check("two gazetteer hits", res->len == 2);
+    t_streq("multi-word synonym", kn_ent_at(res, 0)->val, "Delhi");
+    t_streq("misspelling", kn_ent_at(res, 1)->val, "Mumbai");
+    return t_done();
+}

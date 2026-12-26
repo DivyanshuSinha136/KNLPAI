@@ -1,0 +1,231 @@
+// uni.kc -- Unicode: UTF-8 decoding, character classes for the scripts KNLPAI reads (Latin, Devanagari, Han, Kana, Arabic, Cyrillic),
+// case and diacritic folding (so "Mañana", "MAÑANA" and "manana" are one word), and language detection.
+// Languages: English, Spanish, German, Hindi (Devanagari), Chinese, Japanese, Arabic, Russian.   Author: Divyanshu Sinha (MIT License)
+import "util.kc";
+
+const KL_EN = 0;
+const KL_ES = 1;
+const KL_DE = 2;
+const KL_HI = 3;
+const KL_ZH = 4;
+const KL_JA = 5;
+const KL_AR = 6;
+const KL_RU = 7;
+const KL_COUNT = 8;
+
+fn kn_lang_name(l: int) -> *u8 {
+    switch (l) { case 0: return "en"; case 1: return "es"; case 2: return "de"; case 3: return "hi"; case 4: return "zh"; case 5: return "ja"; case 6: return "ar"; case 7: return "ru"; }
+    return "en";
+}
+fn kn_lang_by_name(s: *u8) -> int { for (l in 0..KL_COUNT) { if (kn_eqi(kn_lang_name(l), s)) { return l; } } return -1; }
+/// the language's own name, for messages
+fn kn_lang_title(l: int) -> *u8 {
+    switch (l) { case 0: return "English"; case 1: return "Español"; case 2: return "Deutsch"; case 3: return "हिन्दी"; case 4: return "中文"; case 5: return "日本語"; case 6: return "العربية"; case 7: return "Русский"; }
+    return "English";
+}
+
+// ---- UTF-8
+/// decode the code point at s[i]; returns its length in bytes (1 for an invalid byte, which is then read as Latin-1)
+fn kn_utf8_next(s: *u8, i: int, cp: *int) -> int {
+    let a = s[i] as int;
+    if (a < 0x80) { *cp = a; return 1; }
+    if (a >= 0xC2 && a < 0xE0 && (s[i + 1] & 0xC0) == 0x80) { *cp = ((a & 0x1F) << 6) | (s[i + 1] & 0x3F); return 2; }
+    if (a >= 0xE0 && a < 0xF0 && (s[i + 1] & 0xC0) == 0x80 && (s[i + 2] & 0xC0) == 0x80) {
+        let v = ((a & 0x0F) << 12) | ((s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+        if (v >= 0x800 && !(v >= 0xD800 && v < 0xE000)) { *cp = v; return 3; }
+    }
+    if (a >= 0xF0 && a < 0xF5 && (s[i + 1] & 0xC0) == 0x80 && (s[i + 2] & 0xC0) == 0x80 && (s[i + 3] & 0xC0) == 0x80) {
+        let v = ((a & 0x07) << 18) | ((s[i + 1] & 0x3F) << 12) | ((s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F);
+        if (v >= 0x10000 && v < 0x110000) { *cp = v; return 4; }
+    }
+    *cp = a; return 1;
+}
+fn kn_sb_cp(sb: *KnSb, cp: int) {
+    if (cp < 0x80) { kn_sb_c(sb, cp); }
+    else if (cp < 0x800) { kn_sb_c(sb, 0xC0 | (cp >> 6)); kn_sb_c(sb, 0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { kn_sb_c(sb, 0xE0 | (cp >> 12)); kn_sb_c(sb, 0x80 | ((cp >> 6) & 0x3F)); kn_sb_c(sb, 0x80 | (cp & 0x3F)); }
+    else { kn_sb_c(sb, 0xF0 | (cp >> 18)); kn_sb_c(sb, 0x80 | ((cp >> 12) & 0x3F)); kn_sb_c(sb, 0x80 | ((cp >> 6) & 0x3F)); kn_sb_c(sb, 0x80 | (cp & 0x3F)); }
+}
+/// the number of code points of a UTF-8 string
+fn kn_utf8_count(s: *u8) -> int { var n = 0; var i = 0; var cp = 0; while (s[i] != 0) { i = i + kn_utf8_next(s, i, &cp); n++; } return n; }
+
+// ---- character classes
+const KC_LETTER = 0;
+const KC_DIGIT = 1;
+const KC_SPACE = 2;
+const KC_PUNCT = 3;
+const KC_HAN = 4;
+const KC_HIRA = 5;
+const KC_KATA = 6;
+const KC_MARK = 7;       // combining marks and vowel signs: they stay inside their word
+const KC_SYM = 8;        // currency symbols
+const KC_IGNORE = 9;     // zero-width characters
+
+/// the value 0..9 of a decimal digit of any script (ASCII, Arabic-Indic, Persian, Devanagari, fullwidth), or -1
+fn kn_digit_val(cp: int) -> int {
+    if (cp >= '0' && cp <= '9') { return cp - '0'; }
+    if (cp >= 0x0660 && cp <= 0x0669) { return cp - 0x0660; }
+    if (cp >= 0x06F0 && cp <= 0x06F9) { return cp - 0x06F0; }
+    if (cp >= 0x0966 && cp <= 0x096F) { return cp - 0x0966; }
+    if (cp >= 0xFF10 && cp <= 0xFF19) { return cp - 0xFF10; }
+    return -1;
+}
+fn kn_cp_class(cp: int) -> int {
+    if (cp < 0x80) {
+        if (cp >= '0' && cp <= '9') { return KC_DIGIT; }
+        if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) { return KC_LETTER; }
+        if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 11 || cp == 12) { return KC_SPACE; }
+        if (cp == '$') { return KC_SYM; }
+        return KC_PUNCT;
+    }
+    if (kn_digit_val(cp) >= 0) { return KC_DIGIT; }
+    if (cp == 0xA0 || cp == 0x3000 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F) { return KC_SPACE; }
+    if (cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0xFEFF || cp == 0x2060 || cp == 0x00AD) { return KC_IGNORE; }
+    // currency
+    if (cp == 0xA2 || cp == 0xA3 || cp == 0xA4 || cp == 0xA5 || (cp >= 0x20A0 && cp <= 0x20BF) || cp == 0xFFE5 || cp == 0xFFE1 || cp == 0xFFE0) { return KC_SYM; }
+    // punctuation
+    if (cp == 0xA1 || cp == 0xA7 || cp == 0xAB || cp == 0xB6 || cp == 0xB7 || cp == 0xBB || cp == 0xBF || cp == 0xD7 || cp == 0xF7 || cp == 0xAC || cp == 0xB0) { return KC_PUNCT; }
+    if (cp >= 0x2010 && cp <= 0x205E && cp != 0x2060) { return KC_PUNCT; }
+    if (cp >= 0x3001 && cp <= 0x303F && cp != 0x3005 && cp != 0x3006 && cp != 0x3007) { return KC_PUNCT; }
+    if (cp >= 0xFF01 && cp <= 0xFF0F) { return KC_PUNCT; }
+    if (cp >= 0xFF1A && cp <= 0xFF20) { return KC_PUNCT; }
+    if (cp >= 0xFF3B && cp <= 0xFF40 && cp != 0xFF3F) { return KC_PUNCT; }
+    if (cp >= 0xFF5B && cp <= 0xFF65) { return KC_PUNCT; }
+    if (cp == 0x060C || cp == 0x061B || cp == 0x061F || cp == 0x066A || cp == 0x066B || cp == 0x066C || cp == 0x06D4 || cp == 0x0964 || cp == 0x0965 || cp == 0x0970) { return KC_PUNCT; }
+    if (cp >= 0x2190 && cp <= 0x23FF) { return KC_PUNCT; }
+    if (cp >= 0x25A0 && cp <= 0x27BF) { return KC_PUNCT; }
+    if (cp >= 0x1F300 && cp <= 0x1FAFF) { return KC_PUNCT; }              // emoji
+    // scripts
+    if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x2FA1F) || cp == 0x3005 || cp == 0x3007) { return KC_HAN; }
+    if (cp >= 0x3041 && cp <= 0x309F) { return KC_HIRA; }
+    if ((cp >= 0x30A0 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) || (cp >= 0xFF66 && cp <= 0xFF9F)) { return KC_KATA; }
+    if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x064B && cp <= 0x065F) || cp == 0x0670 || cp == 0x0640) { return KC_MARK; }
+    if (cp >= 0x0900 && cp <= 0x0903) { return KC_MARK; }
+    if (cp == 0x093C || (cp >= 0x093E && cp <= 0x094F) || (cp >= 0x0951 && cp <= 0x0957) || cp == 0x0962 || cp == 0x0963) { return KC_MARK; }
+    return KC_LETTER;
+}
+
+// ---- folding: lowercase, strip diacritics, unify spelling variants.  The result is what tokens, lexicons and gazetteers are compared in.
+fn kn_latin_ext_base(cp: int) -> int {              // U+0100..U+017F -> a base letter ('a'..'z'), or 0 when it is handled elsewhere
+    // (start, last, letter)
+    var r: int[60] = [0x100,0x105,'a', 0x106,0x10D,'c', 0x10E,0x111,'d', 0x112,0x11B,'e', 0x11C,0x123,'g', 0x124,0x127,'h', 0x128,0x131,'i', 0x134,0x135,'j', 0x136,0x138,'k', 0x139,0x142,'l', 0x143,0x14B,'n', 0x14C,0x151,'o', 0x154,0x159,'r', 0x15A,0x161,'s', 0x162,0x167,'t', 0x168,0x173,'u', 0x174,0x175,'w', 0x176,0x178,'y', 0x179,0x17E,'z', 0x17F,0x17F,'s'];
+    for (i in 0..20) { if (cp >= r[i * 3] && cp <= r[i * 3 + 1]) { return r[i * 3 + 2]; } }
+    return 0;
+}
+/// append the folded form of one code point (nothing for a mark that folds away, two letters for ß æ œ þ)
+fn kn_fold_cp(sb: *KnSb, cp: int) {
+    if (cp < 0x80) { kn_sb_c(sb, (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp); return; }
+    let dv = kn_digit_val(cp);
+    if (dv >= 0) { kn_sb_c(sb, '0' + dv); return; }
+    if (cp >= 0xC0 && cp <= 0xFF) {
+        let c = (cp >= 0xE0 || cp == 0xDF || cp == 0xD7) ? cp : cp + 32;       // to lowercase
+        if (c >= 0xE0 && c <= 0xE5) { kn_sb_c(sb, 'a'); } else if (c == 0xE6) { kn_sb_s(sb, "ae"); } else if (c == 0xE7) { kn_sb_c(sb, 'c'); }
+        else if (c >= 0xE8 && c <= 0xEB) { kn_sb_c(sb, 'e'); } else if (c >= 0xEC && c <= 0xEF) { kn_sb_c(sb, 'i'); } else if (c == 0xF0) { kn_sb_c(sb, 'd'); }
+        else if (c == 0xF1) { kn_sb_c(sb, 'n'); } else if ((c >= 0xF2 && c <= 0xF6) || c == 0xF8) { kn_sb_c(sb, 'o'); } else if (c >= 0xF9 && c <= 0xFC) { kn_sb_c(sb, 'u'); }
+        else if (c == 0xFD || c == 0xFF) { kn_sb_c(sb, 'y'); } else if (c == 0xFE) { kn_sb_s(sb, "th"); } else if (c == 0xDF) { kn_sb_s(sb, "ss"); }
+        else { kn_sb_cp(sb, cp); }
+        return;
+    }
+    if (cp >= 0x100 && cp <= 0x17F) {
+        let b = kn_latin_ext_base(cp);
+        if (cp == 0x132 || cp == 0x133) { kn_sb_s(sb, "ij"); return; }
+        if (cp == 0x152 || cp == 0x153) { kn_sb_s(sb, "oe"); return; }
+        if (b != 0) { kn_sb_c(sb, b); return; }
+    }
+    // fullwidth Latin letters
+    if (cp >= 0xFF21 && cp <= 0xFF3A) { kn_sb_c(sb, cp - 0xFF21 + 'a'); return; }
+    if (cp >= 0xFF41 && cp <= 0xFF5A) { kn_sb_c(sb, cp - 0xFF41 + 'a'); return; }
+    // Cyrillic
+    if (cp >= 0x0410 && cp <= 0x042F) { let c = cp + 32; kn_sb_cp(sb, c); return; }
+    if (cp == 0x0401 || cp == 0x0451) { kn_sb_cp(sb, 0x0435); return; }                  // ё -> е
+    if (cp >= 0x0400 && cp <= 0x040F) { kn_sb_cp(sb, cp + 80); return; }
+    if (cp >= 0x0490 && cp <= 0x04BF && (cp & 1) == 0) { kn_sb_cp(sb, cp + 1); return; }
+    // Greek capitals
+    if (cp >= 0x0391 && cp <= 0x03A9) { kn_sb_cp(sb, cp + 32); return; }
+    // Arabic: harakat and tatweel vanish, alef/ya/kaf variants are unified
+    if ((cp >= 0x064B && cp <= 0x065F) || cp == 0x0670 || cp == 0x0640) { return; }
+    if (cp == 0x0623 || cp == 0x0625 || cp == 0x0622 || cp == 0x0671) { kn_sb_cp(sb, 0x0627); return; }
+    if (cp == 0x0649 || cp == 0x06CC) { kn_sb_cp(sb, 0x064A); return; }
+    if (cp == 0x06A9) { kn_sb_cp(sb, 0x0643); return; }
+    // Devanagari: the nukta vanishes and chandrabindu becomes anusvara (पाँच = पांच)
+    if (cp == 0x093C) { return; }
+    if (cp == 0x0901) { kn_sb_cp(sb, 0x0902); return; }
+    // combining marks (decomposed accents), zero-width characters
+    if (cp >= 0x0300 && cp <= 0x036F) { return; }
+    if (cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0xFEFF || cp == 0x2060 || cp == 0xAD) { return; }
+    if (cp == 0x2019 || cp == 0x2018 || cp == 0x02BC) { kn_sb_c(sb, '\''); return; }
+    kn_sb_cp(sb, cp);
+}
+/// the folded copy of the first n bytes of s
+fn kn_foldn(s: *u8, n: int) -> *u8 {
+    let sb = kn_sb_new(); var i = 0; var cp = 0;
+    while (i < n && s[i] != 0) { let l = kn_utf8_next(s, i, &cp); kn_fold_cp(sb, cp); i = i + l; }
+    return kn_sb_take(sb);
+}
+fn kn_fold(s: *u8) -> *u8 { return kn_foldn(s, strlen(s)); }
+
+// ---- scripts and language detection
+/// counts[0] Latin letters, [1] Devanagari, [2] Arabic, [3] Cyrillic, [4] Han, [5] Kana, [6] other letters
+fn kn_script_counts(s: *u8, counts: *int) {
+    for (k in 0..7) { counts[k] = 0; }
+    var i = 0; var cp = 0;
+    while (s[i] != 0) {
+        let l = kn_utf8_next(s, i, &cp); i = i + l;
+        let c = kn_cp_class(cp);
+        if (c == KC_LETTER || c == KC_MARK) {
+            if (cp < 0x250) { counts[0]++; } else if (cp >= 0x0900 && cp <= 0x097F) { counts[1]++; } else if ((cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) || (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF)) { counts[2]++; }
+            else if (cp >= 0x0400 && cp <= 0x04FF) { counts[3]++; } else { counts[6]++; }
+        } else if (c == KC_HAN) { counts[4]++; } else if (c == KC_HIRA || c == KC_KATA) { counts[5]++; }
+    }
+}
+fn kn_score_words(text: *u8, words: *u8) -> int {
+    let f = kn_fold(text); let n = strlen(f); var score = 0; var i = 0;
+    while (i < n) {
+        while (i < n && !kn_isalpha(f[i])) { i++; }
+        var j = i; while (j < n && kn_isalpha(f[j])) { j++; }
+        if (j > i) { let word = kn_dupn(f + i, j - i); let w = kn_wrap(" ", word, " "); if (strstr(words, w) >= 0) { score++; } kn_free(w); kn_free(word); }
+        i = j;
+    }
+    kn_free(f);
+    return score;
+}
+/// the language of a text: by script (Devanagari, Arabic, Cyrillic, kana -> Japanese, Han -> Chinese) and, for Latin text, by common words and letters
+var kn_detect_evidence: int;
+/// the language of a text; kn_detect_evidence is then > 0 when something showed it (a script, or common words), 0 for "ok", "Goa" and the like
+fn kn_detect_lang_base(text: *u8) -> int {
+    kn_detect_evidence = 0;
+    var c: int[7]; kn_script_counts(text, &c[0]);
+    let nonlatin = c[1] + c[2] + c[3] + c[4] + c[5];
+    if (c[5] > 0 && c[5] + c[4] >= c[0]) { kn_detect_evidence = 1; return KL_JA; }
+    if (nonlatin > 0 && nonlatin >= c[0]) {
+        kn_detect_evidence = 1;
+        var best = 1; var bl = KL_HI;
+        if (c[2] > c[best]) { best = 2; bl = KL_AR; } if (c[3] > c[best]) { best = 3; bl = KL_RU; } if (c[4] > c[best]) { best = 4; bl = KL_ZH; }
+        return bl;
+    }
+    // Latin script: English, Spanish or German
+    let en = kn_score_words(text, " the and is are to of in on at a an for my me i you your we want would like book booking flight flights ticket tickets from please thanks thank hello hi hey what when where how much can do does it this that with have has will tomorrow today next ");
+    var es = kn_score_words(text, " el la los las de del que y en un una es por con para se al lo su mi tu quiero quisiera reservar reserva vuelo vuelos billete billetes desde hasta hola gracias por favor manana hoy ayer cuando donde como cuanto puedo puede necesito si no esta este esta ");
+    var de = kn_score_words(text, " der die das den dem des und ist sind nicht ein eine einen einem ich du sie wir zu mit von fur auf bei nach aus am im um bitte danke hallo flug fluge buchen buchung moechte mochte will wann wo wie viel kann kann morgen heute gestern ubermorgen ja nein ");
+    // letters that give a language away
+    var i = 0; var cp = 0; var tilde = 0; var umlaut = 0;
+    while (text[i] != 0) {
+        let l = kn_utf8_next(text, i, &cp); i = i + l;
+        if (cp == 0xF1 || cp == 0xD1 || cp == 0xA1 || cp == 0xBF || cp == 0xE1 || cp == 0xE9 || cp == 0xED || cp == 0xF3 || cp == 0xFA) { tilde++; }
+        if (cp == 0xE4 || cp == 0xF6 || cp == 0xFC || cp == 0xDF || cp == 0xC4 || cp == 0xD6 || cp == 0xDC) { umlaut++; }
+    }
+    es = es + (tilde > 0 ? 1 + tilde / 2 : 0); de = de + (umlaut > 0 ? 1 + umlaut / 2 : 0);
+    kn_detect_evidence = kn_max(en, kn_max(es, de));
+    if (es > en && es >= de) { return KL_ES; }
+    if (de > en && de > es) { return KL_DE; }
+    return KL_EN;
+}
+
+/// the character n-grams (of `size` code points, not bytes) of a word
+fn kn_cp_grams(pw: *u8, size: int, out: *KnVec) {
+    let n = strlen(pw); let st = kn_alloc((n + 2) * 8) as *int; var cnt = 0; var i = 0; var cp = 0;
+    while (pw[i] != 0) { st[cnt] = i; i = i + kn_utf8_next(pw, i, &cp); cnt++; }
+    st[cnt] = i;
+    for (a in 0..cnt - size + 1) { kn_vec_push(out, kn_dupn(pw + st[a], st[a + size] - st[a]) as int); }
+    kn_free(st as *u8);
+}

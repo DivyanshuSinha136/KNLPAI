@@ -1,0 +1,77 @@
+// the dialogue manager: confirmation, corrections, topic changes, resets, injected slots, and saving and restoring the state as JSON
+import "common.kc";
+
+fn h_book(a: *KnArgs) -> *u8 { kn_args_out(a, "ref", "KN1"); kn_args_out(a, "fare", "Rs 1"); return "ok"; }
+fn h_status(a: *KnArgs) -> *u8 { return "on time"; }
+fn h_cancel(a: *KnArgs) -> *u8 { return kn_args_keep(a, sprintf("cancelled %s", kn_args_get(a, "flight_no"))); }
+
+fn main() -> int {
+    kn_set_today(2026, 12, 13);
+    let d = t_domain("airline.knl"); if (d == null) { return 1; }
+    let ai = kn_ai_train(d, kn_train_opts());
+    kn_ai_register(ai, "book_flight", &h_book as int); kn_ai_register(ai, "check_status", &h_status as int); kn_ai_register(ai, "cancel_booking", &h_cancel as int);
+    kn_ai_load_kb(ai, "data/airline_policy.kb"); if (ai->kb == null || ai->kb->docs->len == 0) { kn_ai_load_kb(ai, "../data/airline_policy.kb"); }
+    // the word lists
+    t_check("affirm", kn_is_affirm("yes") && kn_is_affirm("Yeah sure, go ahead") && kn_is_affirm("ok do it") && kn_is_affirm("haan"));
+    t_check("not affirm", !kn_is_affirm("maybe") && !kn_is_affirm("please") && !kn_is_affirm("the flight is late"));
+    t_check("deny", kn_is_deny("no") && kn_is_deny("nope, wrong flight") && kn_is_deny("please do not") && kn_is_deny("nahi"));
+    t_check("not deny", !kn_is_deny("yes") && !kn_is_deny("I know it"));
+    t_check("reset phrases", kn_is_reset("never mind") && kn_is_reset("Start over please") && kn_is_reset("reset") && !kn_is_reset("reset my password for the airline"));
+    // confirmation: yes
+    var dl = kn_dialog_new(ai);
+    t_streq("asks to confirm", kn_dialog_say(dl, "cancel flight AI202"), "Cancel the booking on flight AI202? (yes/no)");
+    t_check("state is confirming", dl->confirming == 1 && dl->intent >= 0);
+    t_check("yes runs the function", kn_contains(kn_dialog_say(dl, "yes"), "cancelled AI202") && dl->intent < 0 && dl->confirming == 0);
+    // no
+    kn_dialog_say(dl, "cancel flight AI202");
+    t_streq("no declines", kn_dialog_say(dl, "no"), "Okay, I have left everything as it is.");
+    t_check("nothing pending", dl->intent < 0);
+    // a correction while confirming
+    kn_dialog_say(dl, "cancel flight AI202");
+    let corr = kn_dialog_say(dl, "no, flight UK811 please");
+    t_check("correction updates and asks again", kn_contains(corr, "UK811") && dl->confirming == 1);
+    t_check("then yes uses the corrected value", kn_contains(kn_dialog_say(dl, "yes"), "cancelled UK811"));
+    // an unclear answer
+    kn_dialog_say(dl, "cancel flight AI202");
+    t_check("unclear answer: asked again", kn_contains(kn_dialog_say(dl, "hmm"), "Please answer yes or no") && dl->confirming == 1);
+    // a different subject while confirming
+    t_check("topic change drops the confirmation", kn_contains(kn_dialog_say(dl, "how much luggage can i carry"), "cabin bag") && dl->confirming == 0 && dl->intent < 0);
+    // reset
+    kn_dialog_say(dl, "book a flight"); kn_dialog_say(dl, "pune");
+    t_check("reset phrase", kn_contains(kn_dialog_say(dl, "never mind"), "start over") && dl->intent < 0 && kn_dialog_get(dl, "from") == null);
+    t_check("reset with nothing pending is ordinary text", !kn_contains(kn_dialog_say(dl, "never mind"), "start over"));
+    // injected slots: the dialogue does not ask for what the application already knows
+    kn_dialog_reset(dl);
+    t_check("set a slot", kn_dialog_set(dl, "from", "Pune") && !kn_dialog_set(dl, "nosuch", "x"));
+    t_streq("asks for the next missing slot only", kn_dialog_say(dl, "book a flight"), "Where would you like to go?");
+    // state round trip in the middle of a booking
+    kn_dialog_say(dl, "goa");
+    let js = kn_dialog_to_json(dl);
+    t_check("json has the state", kn_contains(js, "\"intent\":\"book_flight\"") && kn_contains(js, "\"awaiting\":\"date\"") && kn_contains(js, "\"from\":\"Pune\"") && kn_contains(js, "\"to\":\"Goa\""));
+    let dl2 = kn_dialog_from_json(ai, js); t_check("restored", dl2 != null);
+    t_check("the restored dialogue goes on where it stopped", kn_contains(kn_dialog_say(dl2, "next friday"), "Booked!") && dl2->intent < 0);
+    t_check("the original is unaffected", dl->intent >= 0 && kn_dialog_get(dl, "to") != null);
+    // state while confirming survives too
+    let dl3 = kn_dialog_new(ai); kn_dialog_say(dl3, "cancel flight AI202");
+    let dl4 = kn_dialog_from_json(ai, kn_dialog_to_json(dl3));
+    t_check("restored confirmation", dl4 != null && dl4->confirming == 1 && kn_contains(kn_dialog_say(dl4, "yes"), "cancelled AI202"));
+    // untrusted state is refused
+    t_check("not JSON", kn_dialog_from_json(ai, "{nope") == null);
+    t_check("not an object", kn_dialog_from_json(ai, "[1,2]") == null);
+    t_check("unknown intent", kn_dialog_from_json(ai, "{\"intent\":\"drop_tables\"}") == null);
+    t_check("unknown slot", kn_dialog_from_json(ai, "{\"slots\":{\"evil\":\"x\"}}") == null);
+    t_check("wrong value type", kn_dialog_from_json(ai, "{\"slots\":{\"from\":{\"a\":1}}}") == null);
+    t_check("confirming without a function", kn_dialog_from_json(ai, "{\"intent\":\"greet\",\"confirming\":true}") == null);
+    t_check("an empty object is a fresh dialogue", kn_dialog_from_json(ai, "{}") != null);
+    // multi slots round trip
+    let pa = kn_ai_train(t_domain("pizza.knl"), kn_train_opts()); let pd = kn_dialog_new(pa);
+    kn_dialog_say(pd, "i want a pizza"); kn_dialog_say(pd, "large");
+    kn_dialog_set(pd, "toppings", "olives"); kn_dialog_set(pd, "toppings", "corn");
+    let pj = kn_dialog_to_json(pd); t_check("multi slot is an array", kn_contains(pj, "\"toppings\":[\"olives\",\"corn\"]"));
+    let pd2 = kn_dialog_from_json(pa, pj); t_check("multi slot restored", pd2 != null && kn_contains(kn_dialog_get(pd2, "toppings"), "olives"));
+    // the JSON reader on its own
+    let j = kn_json_parse("{\"a\":[1,2,{\"b\":\"\\u00e9\"}],\"c\":true}");
+    t_check("json reader", j != null && kn_j_get(j, "c")->t == KJ_BOOL && kn_j_get(j, "a")->items->len == 3);
+    t_check("json strictness", kn_json_parse("{'a':1}") == null && kn_json_parse("[1 2]") == null && kn_json_parse("{\"a\":1,}") == null && kn_json_parse("") == null);
+    return t_done();
+}

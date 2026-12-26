@@ -1,0 +1,369 @@
+// ai.kc -- KnAi bundles a domain with its trained NLU and generator, and the dialogue manager that ties them together:
+// parse an utterance, keep the slots across turns, ask for what is missing, answer when the frame is complete.
+// Author: Divyanshu Sinha (MIT License)
+import "gen.kc";
+import "fnmap.kc";
+import "rag.kc";
+import "json.kc";
+import "msgs.kc";
+import "dlex.kc";
+
+struct KnAi { dom: *KnDomain, nlu: *KnNlu, gen: *KnGen, use_gen: int, kb: *KnKb, fns: *KnMap }
+
+/// train everything from a domain
+fn kn_ai_train(d: *KnDomain, o: *KnTrainOpts) -> *KnAi {
+    let ai = kn_alloc(sizeof(KnAi)) as *KnAi;
+    ai->dom = d; ai->nlu = kn_nlu_train(d, o);
+    if (ai->nlu == null) { return null; }
+    ai->gen = kn_gen_train(d); ai->use_gen = 1; ai->fns = kn_map_new();
+    return ai;
+}
+fn kn_ai_parse(ai: *KnAi, text: *u8) -> *KnFrame { return kn_nlu_parse(ai->nlu, text); }
+
+/// say an act with slots: the learned generator when it knows the act (and use_gen is on), otherwise the best template
+fn kn_ai_say(ai: *KnAi, act: *u8, vals: *KnVals) -> *u8 {
+    if (ai->use_gen != 0 && ai->gen != null && kn_gen_has_act(ai->gen, act)) {
+        let s = kn_gen_say(ai->gen, ai->dom, act, vals, 0);
+        if (s != null) { return s; }
+    }
+    return kn_nlg_say(ai->dom, act, vals);
+}
+// ------------------------------------------------------------------ function mapping and retrieval
+/// bind the handler of a `function` block of the domain: kn_ai_register(ai, "book_flight", &handler) where handler is fn(*KnArgs) -> *u8
+fn kn_ai_register(ai: *KnAi, name: *u8, handler: int) -> bool {
+    if (kn_func_index(ai->dom, name) < 0) { kn_set_error("the domain has no function block with this name"); return false; }
+    kn_map_put(ai->fns, name, handler); return true;
+}
+/// attach a knowledge base to the AI (used by the `rag` blocks)
+fn kn_ai_set_kb(ai: *KnAi, kb: *KnKb) { ai->kb = kb; }
+fn kn_ai_load_kb(ai: *KnAi, path: *u8) -> int {
+    if (ai->kb == null) { ai->kb = kn_kb_new(); }
+    return kn_kb_load(ai->kb, path);
+}
+/// the first slot that is still needed before the intent can be carried out: its required slots, then the required arguments of its function
+fn kn_missing_slot(d: *KnDomain, intent: int, vals: *KnVals) -> int {
+    let it = kn_dom_intent(d, intent);
+    for (a in 0..it->req->len) { if (kn_vals_get(vals, kn_dom_slot(d, it->req->p[a])->name) == null) { return it->req->p[a]; } }
+    let fi = kn_func_for_intent(d, intent);
+    if (fi >= 0) { return kn_func_missing(d, kn_dom_func(d, fi), vals); }
+    return -1;
+}
+/// a built-in sentence with one %s filled in
+fn kn_msg_fmt(id: int, arg: *u8) -> *u8 {
+    let m = kn_msg(id); let p = strstr(m, "%s");
+    if (p < 0) { return m; }
+    let sb = kn_sb_new(); kn_sb_n(sb, m, p); kn_sb_s(sb, arg); kn_sb_s(sb, m + p + 2); kn_free(m); return kn_sb_take(sb);
+}
+/// act `act` if the domain has it, else the built-in sentence `id`
+fn kn_say_or_msg(ai: *KnAi, act: *u8, vals: *KnVals, id: int) -> *u8 { let m = kn_msg(id); let r = kn_say_or(ai, act, vals, m); kn_free(m); return r; }
+/// the language of replies for a frame: the language the user wrote in when the domain speaks it, else the domain's default
+fn kn_reply_lang(d: *KnDomain, lang: int, evidence: int) -> int { if (evidence > 0 && ((d->langs >> lang) & 1) != 0) { return lang; } return d->deflang; }
+fn kn_say_or(ai: *KnAi, act: *u8, vals: *KnVals, dflt: *u8) -> *u8 {
+    if (kn_act_index(ai->dom, act) >= 0) { let r = kn_ai_say(ai, act, vals); if (r != null) { return r; } }
+    return kn_dup(dflt);
+}
+/// carry out an intent whose slots are complete: call its function, or answer from the knowledge base, or just say its act.
+/// `query` is the user's words (the retrieval query).  Returns the reply (owned by the caller).
+fn kn_fulfill(ai: *KnAi, intent: int, vals: *KnVals, query: *u8) -> *u8 {
+    let d = ai->dom; let it = kn_dom_intent(d, intent);
+    let fi = kn_func_for_intent(d, intent); let ri = kn_rag_for_intent(d, intent);
+    if (fi >= 0) {
+        let f = kn_dom_func(d, fi);
+        let hp = kn_map_get(ai->fns, f->name, 0);
+        var res: *u8 = null; var err: *u8 = null; let args = kn_func_args(d, f, vals);
+        if (hp == 0) { err = kn_args_keep(args, sprintf("the function '%s' is not registered", f->name)); }
+        else {
+            kn_clear_error();
+            let h = hp as fn(*KnArgs) -> *u8;
+            res = h(args);
+            if (res == null) { err = kn_args_keep(args, kn_dup(strlen(kn_error()) > 0 ? kn_error() : "it failed")); }
+        }
+        if (err != null) {
+            kn_vals_set(vals, "error", err); kn_vals_set(vals, "function", f->name);
+            let fm = kn_msg(KM_FAILED); let dflt = kn_cat(fm, err); kn_free(fm);
+            let rep = kn_say_or(ai, "function_error", vals, dflt);
+            kn_free(dflt); kn_args_free(args);
+            return rep;
+        }
+        kn_vals_set(vals, "result", res);
+        // the arguments as the function saw them (defaults included) are available to the reply as the slots they came from
+        for (i in 0..f->argname->len) { let sn = kn_dom_slot(d, f->argslot->p[i])->name; if (kn_vals_get(vals, sn) == null && kn_args_get(args, kn_vec_str(f->argname, i)) != null) { kn_vals_set(vals, sn, kn_args_get(args, kn_vec_str(f->argname, i))); } }
+        for (i in 0..args->outn->len) { kn_vals_set(vals, kn_vec_str(args->outn, i), kn_vec_str(args->outv, i)); }
+        let rep = kn_say_or(ai, f->says != null ? f->says : it->name, vals, res);
+        kn_args_free(args);
+        return rep;
+    }
+    if (ri >= 0) {
+        let r = kn_dom_rag(d, ri);
+        if (ai->kb == null || ai->kb->docs->len == 0) { return kn_msg(KM_NO_DOCS); }
+        // slots sharpen the query (entity and text values) and filter by document metadata
+        let extra = kn_vec_new(); let filt = kn_vals_new();
+        for (i in 0..vals->names->len) {
+            let si = kn_slot_index(d, kn_vec_str(vals->names, i));
+            if (si < 0) { continue; }
+            let k = kn_dom_slot(d, si)->kind;
+            if (k == KN_E_TEXT || k >= KN_E_CUSTOM) { let parts = kn_split(kn_vec_str(vals->vals, i), 30, true); for (q in 0..parts->len) { kn_vec_push(extra, parts->p[q]); } kn_vec_free(parts); }
+        }
+        for (i in 0..r->fkey->len) {
+            let v = kn_vals_get(vals, kn_dom_slot(d, r->fslot->p[i])->name);
+            if (v != null) { let first = kn_split(v, 30, true); if (first->len > 0) { kn_vals_set(filt, kn_vec_str(r->fkey, i), kn_vec_str(first, 0)); } kn_vec_free_deep(first); }
+        }
+        let ans = kn_kb_answer(ai->kb, query, extra, filt, r->top, r->min_score, r->min_cov, 2);
+        kn_vals_set(vals, "query", query);
+        if (ans->found != 0) {
+            kn_vals_set(vals, "answer", ans->text); kn_vals_set(vals, "title", ans->title); kn_vals_set(vals, "source", ans->title);
+            let sj = kn_join_list(ans->sources, "and"); kn_vals_set(vals, "sources", sj); kn_free(sj);
+            let sc = sprintf("%.2f", ans->score); kn_vals_set(vals, "score", sc); free(sc);
+            let act = r->says != null ? r->says : "answer";
+            let dflt = kn_sb_new(); kn_sb_s(dflt, ans->text); kn_sb_c(dflt, ' '); kn_sb_take_s(dflt, kn_msg_fmt(KM_SOURCE, ans->title));
+            let reply = kn_say_or(ai, act, vals, dflt->p);
+            kn_free(dflt->p); kn_free(dflt as *u8); kn_answer_free(ans); kn_vec_free_deep(extra); kn_vals_free(filt);
+            return reply;
+        }
+        kn_answer_free(ans); kn_vec_free_deep(extra); kn_vals_free(filt);
+        return kn_say_or_msg(ai, "no_answer", vals, KM_NO_ANSWER);
+    }
+    let s = kn_ai_say(ai, it->name, vals);
+    return s == null ? kn_dup("Done.") : s;
+}
+
+/// frame -> reply for an act of the frame's own choosing (the intent's name)
+fn kn_ai_reply_to(ai: *KnAi, f: *KnFrame) -> *u8 {
+    kn_set_lang(kn_reply_lang(ai->dom, f->lang, f->lang_ev));
+    let vals = kn_vals_from_frame(f);
+    if (f->intent < 0 || kn_eq(f->name, "out_of_scope")) {
+        let s = kn_ai_say(ai, KN_FALLBACK, vals); kn_vals_free(vals);
+        return s == null ? kn_msg(KM_NOT_UNDERSTOOD) : s;
+    }
+    let miss = kn_missing_slot(ai->dom, f->intent, vals);
+    if (miss >= 0) {                                     // a required slot or function argument is missing: ask for it
+        let pr = kn_intent_prompt(kn_dom_intent(ai->dom, f->intent), miss);
+        let q = pr != null ? kn_render(ai->dom, pr, vals) : kn_msg_fmt(KM_ASK_GENERIC, kn_dom_slot(ai->dom, miss)->name);
+        kn_vals_free(vals); return q;
+    }
+    let s = kn_fulfill(ai, f->intent, vals, f->text);
+    kn_vals_free(vals);
+    return s;
+}
+
+// ------------------------------------------------------------------ the dialogue manager
+struct KnDialog { ai: *KnAi, intent: int, vals: *KnVals, awaiting: int, turns: int, last: *KnFrame, query: *u8, confirming: int, lang: int }
+
+fn kn_dialog_new(ai: *KnAi) -> *KnDialog {
+    let d = kn_alloc(sizeof(KnDialog)) as *KnDialog;
+    d->ai = ai; d->intent = -1; d->vals = kn_vals_new(); d->awaiting = -1; d->lang = ai->dom->deflang;
+    return d;
+}
+fn kn_dialog_reset(dl: *KnDialog) { kn_vals_free(dl->vals); dl->vals = kn_vals_new(); dl->intent = -1; dl->awaiting = -1; dl->confirming = 0; kn_free(dl->query); dl->query = null; }
+fn kn_dialog_free(dl: *KnDialog) { if (dl == null) { return; } kn_vals_free(dl->vals); kn_frame_free(dl->last); kn_free(dl->query); kn_free(dl as *u8); }
+
+/// the value collected so far for a slot (null when none)
+fn kn_dialog_get(dl: *KnDialog, name: *u8) -> *u8 { return kn_vals_get(dl->vals, name); }
+/// put a value into the dialogue from outside (a user profile, a button): the slot has to exist in the domain
+fn kn_dialog_set(dl: *KnDialog, name: *u8, value: *u8) -> bool {
+    let si = kn_slot_index(dl->ai->dom, name);
+    if (si < 0) { kn_set_error("unknown slot"); return false; }
+    if (kn_dom_slot(dl->ai->dom, si)->multi != 0) { kn_vals_add(dl->vals, name, value); } else { kn_vals_set(dl->vals, name, value); }
+    return true;
+}
+fn kn_dialog_first_missing(dl: *KnDialog) -> int { if (dl->intent < 0) { return -1; } return kn_missing_slot(dl->ai->dom, dl->intent, dl->vals); }
+fn kn_dialog_take(dl: *KnDialog, f: *KnFrame) {
+    for (i in 0..f->slots->len) { let s = kn_frame_slot(f, i); if (kn_dom_slot(dl->ai->dom, s->slot)->multi != 0) { kn_vals_add(dl->vals, s->name, s->value); } else { kn_vals_set(dl->vals, s->name, s->value); } }
+}
+fn kn_dialog_keep_allowed(dl: *KnDialog) {                  // after an intent switch: drop slots the new intent does not use
+    let d = dl->ai->dom; let it = kn_dom_intent(d, dl->intent);
+    var i = 0;
+    while (i < dl->vals->names->len) {
+        let si = kn_slot_index(d, kn_vec_str(dl->vals->names, i));
+        if (si >= 0 && !kn_intent_allows(it, si)) { kn_vals_del(dl->vals, kn_vec_str(dl->vals->names, i)); } else { i++; }
+    }
+}
+
+fn kn_dialog_confirm_prompt(dl: *KnDialog) -> *u8 {
+    let ai = dl->ai; let d = ai->dom; let it = kn_dom_intent(d, dl->intent);
+    let fi = kn_func_for_intent(d, dl->intent); let f = kn_dom_func(d, fi);
+    var act = f->confirm;
+    if (act == null || kn_eq(act, "yes") || strlen(act) == 0) { act = kn_wrap("confirm_", it->name, ""); } else { act = kn_dup(act); }
+    var reply: *u8 = null;
+    if (kn_act_index(d, act) >= 0) { reply = kn_ai_say(ai, act, dl->vals); }
+    kn_free(act);
+    if (reply != null) { return reply; }
+    let sb = kn_sb_new(); kn_sb_take_s(sb, kn_msg(KM_CONFIRM_PREFIX)); let plen = sb->len;
+    for (i in 0..f->argname->len) {
+        let sn = kn_dom_slot(d, f->argslot->p[i])->name; let v = kn_vals_get(dl->vals, sn);
+        if (v == null) { continue; }
+        if (sb->len > plen) { kn_sb_s(sb, ", "); }
+        kn_sb_s(sb, kn_vec_str(f->argname, i)); kn_sb_s(sb, " "); kn_sb_take_s(sb, kn_say_slot(d, sn, v));
+    }
+    kn_sb_take_s(sb, kn_msg(KM_CONFIRM_SUFFIX));
+    return kn_sb_take(sb);
+}
+
+/// a turn while a confirmation is pending.  Returns null when the user changed the subject (the state is cleared and the caller goes on normally).
+fn kn_dialog_confirm_turn(dl: *KnDialog, text: *u8) -> *u8 {
+    let ai = dl->ai; let d = ai->dom;
+    let aff = kn_is_affirm(text); let den = kn_is_deny(text);
+    let f0 = kn_nlu_parse(ai->nlu, text);
+    if (f0->intent >= 0 && f0->intent != dl->intent && f0->conf >= 0.75 && !aff && !den) { kn_frame_free(f0); kn_dialog_reset(dl); return null; }
+    kn_frame_free(f0);
+    let f = kn_nlu_parse_with(ai->nlu, text, dl->intent);
+    let changed = f->slots->len > 0;
+    if (changed) { kn_dialog_take(dl, f); }
+    kn_frame_free(dl->last); dl->last = f;
+    if (aff && !den) { let r = kn_fulfill(ai, dl->intent, dl->vals, dl->query != null ? dl->query : text); kn_dialog_reset(dl); return r; }
+    if (den && !changed) { kn_dialog_reset(dl); let v = kn_vals_new(); let r = kn_say_or_msg(ai, "declined", v, KM_DECLINED); kn_vals_free(v); return r; }
+    let q = kn_dialog_confirm_prompt(dl);
+    if (changed) { return q; }
+    let yn = kn_msg(KM_YESNO); let r = kn_cat(yn, q); kn_free(yn); kn_free(q); return r;
+}
+
+/// one turn: the user says `text`, the manager answers.  The returned string is owned by the caller.
+fn kn_dialog_say(dl: *KnDialog, text: *u8) -> *u8 {
+    let ai = dl->ai; let d = ai->dom;
+    kn_nlg_set_seed(dl->turns); dl->turns++;
+    let dlang = kn_detect_lang(text); if (kn_detect_evidence > 0 && ((d->langs >> dlang) & 1) != 0) { dl->lang = dlang; }
+    kn_set_lang(dl->lang);
+    if (dl->intent >= 0 && kn_is_reset(text)) { kn_dialog_reset(dl); let v = kn_vals_new(); let r = kn_say_or_msg(ai, "reset", v, KM_RESET); kn_vals_free(v); return r; }
+    if (dl->confirming != 0 && dl->intent >= 0) { let r = kn_dialog_confirm_turn(dl, text); if (r != null) { return r; } }
+    var f = kn_nlu_parse(ai->nlu, text);
+    // a reply to our own question: keep the pending intent unless the user clearly changed the subject
+    if (dl->intent >= 0 && dl->awaiting >= 0) {
+        let switched = f->intent >= 0 && f->intent != dl->intent && f->conf >= 0.75;
+        if (!switched) {
+            kn_frame_free(f);
+            f = kn_nlu_parse_with(ai->nlu, text, dl->intent);
+            if (!kn_frame_filled(f, dl->awaiting)) {                        // a bare answer: "Mumbai", "tomorrow", "AI202"
+                let sl = kn_dom_slot(d, dl->awaiting);
+                let t = kn_tokenize(text); let all = kn_extract_all(t, d->gaz);
+                if (sl->kind == KN_E_TEXT) {
+                    if (t->n > 0 && t->n <= 5) { let v = kn_trim_punct(text); kn_frame_add(f, d, dl->awaiting, v, text, 0, strlen(text), 0.6, sl->kind, 1); kn_free(v); }
+                } else {
+                    let e = kn_best_entity(all, sl->kind, 0, t->n);
+                    if (e != null) { let rw = kn_dupn(t->src + e->start, e->end - e->start); kn_frame_add(f, d, dl->awaiting, e->val, rw, e->start, e->end, e->score, sl->kind, 1); kn_free(rw); }
+                }
+                kn_ents_free(all); kn_toks_free(t);
+            }
+        }
+    }
+    var reply: *u8 = null;
+    if ((f->intent < 0 || kn_eq(f->name, "out_of_scope")) && (dl->intent < 0 || dl->awaiting < 0)) {
+        let v = kn_vals_new(); reply = kn_ai_say(ai, KN_FALLBACK, v); kn_vals_free(v);
+        if (reply == null) { reply = kn_msg(KM_NOT_UNDERSTOOD); }
+    } else {
+        if (f->intent >= 0 && f->intent != dl->intent) { dl->intent = f->intent; kn_dialog_keep_allowed(dl); kn_free(dl->query); dl->query = kn_dup(text); }
+        kn_dialog_take(dl, f);
+        let it = kn_dom_intent(d, dl->intent);
+        let miss = kn_dialog_first_missing(dl);
+        if (miss >= 0) {
+            dl->awaiting = miss; let sl = kn_dom_slot(d, miss);
+            let pr = kn_intent_prompt(it, miss);
+            if (pr != null) { reply = kn_render(d, pr, dl->vals); }
+            else { reply = kn_msg_fmt(KM_ASK_GENERIC, sl->name); }
+        } else {
+            let fi = kn_func_for_intent(d, dl->intent);
+            if (fi >= 0 && kn_dom_func(d, fi)->confirm != null) { dl->confirming = 1; dl->awaiting = -1; reply = kn_dialog_confirm_prompt(dl); }
+            else { reply = kn_fulfill(ai, dl->intent, dl->vals, dl->query != null ? dl->query : text); kn_dialog_reset(dl); }
+        }
+    }
+    kn_frame_free(dl->last); dl->last = f;
+    return reply;
+}
+
+// ---- the state of a dialogue as JSON, so that a stateless server can keep sessions in a database
+/// {"v":1,"intent":"book_flight","awaiting":"date","confirming":false,"turns":3,"query":"...","slots":{"from":"Pune","toppings":["a","b"]}}
+fn kn_dialog_to_json(dl: *KnDialog) -> *u8 {
+    let d = dl->ai->dom; let sb = kn_sb_new();
+    kn_sb_s(sb, "{\"v\":1,\"intent\":"); kn_json_str(sb, dl->intent >= 0 ? kn_dom_intent(d, dl->intent)->name : "");
+    kn_sb_s(sb, ",\"awaiting\":"); kn_json_str(sb, dl->awaiting >= 0 ? kn_dom_slot(d, dl->awaiting)->name : "");
+    kn_sb_s(sb, ",\"confirming\":"); kn_sb_s(sb, dl->confirming != 0 ? "true" : "false");
+    kn_sb_s(sb, ",\"lang\":"); kn_json_str(sb, kn_lang_name(dl->lang));
+    kn_sb_s(sb, ",\"turns\":"); kn_sb_i(sb, dl->turns);
+    kn_sb_s(sb, ",\"query\":"); kn_json_str(sb, dl->query != null ? dl->query : "");
+    kn_sb_s(sb, ",\"slots\":{");
+    for (i in 0..dl->vals->names->len) {
+        if (i > 0) { kn_sb_c(sb, ','); }
+        let nm = kn_vec_str(dl->vals->names, i); let v = kn_vec_str(dl->vals->vals, i);
+        kn_json_str(sb, nm); kn_sb_c(sb, ':');
+        if (kn_index(v, 30) >= 0) { let parts = kn_split(v, 30, true); kn_sb_c(sb, '['); for (k in 0..parts->len) { if (k > 0) { kn_sb_c(sb, ','); } kn_json_str(sb, kn_vec_str(parts, k)); } kn_sb_c(sb, ']'); kn_vec_free_deep(parts); }
+        else { kn_json_str(sb, v); }
+    }
+    kn_sb_s(sb, "}}");
+    return kn_sb_take(sb);
+}
+/// restore a dialogue from kn_dialog_to_json.  The text is treated as untrusted: unknown intents and slots, wrong types and
+/// oversized values are refused (null, kn_error says why).
+fn kn_dialog_from_json(ai: *KnAi, text: *u8) -> *KnDialog {
+    let j = kn_json_parse(text);
+    if (j == null || j->t != KJ_OBJ) { kn_json_free(j); kn_set_error("the dialogue state is not a JSON object"); return null; }
+    let dl = kn_dialog_new(ai); let d = ai->dom; var ok = true;
+    let intent = kn_j_str(kn_j_get(j, "intent"));
+    if (intent != null && strlen(intent) > 0) { dl->intent = kn_intent_index(d, intent); if (dl->intent < 0) { ok = false; kn_set_error("the state names an unknown intent"); } }
+    let aw = kn_j_str(kn_j_get(j, "awaiting"));
+    if (ok && aw != null && strlen(aw) > 0) { dl->awaiting = kn_slot_index(d, aw); if (dl->awaiting < 0) { ok = false; kn_set_error("the state names an unknown slot"); } }
+    let cf = kn_j_get(j, "confirming"); if (cf != null && cf->t == KJ_BOOL && cf->n != 0.0) { dl->confirming = 1; }
+    if (dl->confirming != 0 && (dl->intent < 0 || kn_func_for_intent(d, dl->intent) < 0)) { ok = false; kn_set_error("the state confirms something that has no function"); }
+    let lg = kn_j_str(kn_j_get(j, "lang")); if (lg != null) { let li = kn_lang_by_name(lg); if (li >= 0 && ((d->langs >> li) & 1) != 0) { dl->lang = li; } }
+    let tn = kn_j_get(j, "turns"); if (tn != null && tn->t == KJ_NUM && tn->n >= 0.0 && tn->n < 1000000000.0) { dl->turns = tn->n as int; }
+    let q = kn_j_str(kn_j_get(j, "query")); if (q != null && strlen(q) > 0 && strlen(q) <= 4096) { dl->query = kn_dup(q); }
+    let sl = kn_j_get(j, "slots");
+    if (ok && sl != null) {
+        if (sl->t != KJ_OBJ) { ok = false; kn_set_error("slots must be an object"); }
+        else {
+            for (i in 0..sl->keys->len) {
+                let name = kn_vec_str(sl->keys, i); let si = kn_slot_index(d, name); let v = sl->items->p[i] as *KnJ;
+                if (si < 0) { ok = false; kn_set_error("the state names an unknown slot"); break; }
+                if (v->t == KJ_STR && strlen(v->s) <= 1024) { kn_vals_set(dl->vals, name, v->s); }
+                else if (v->t == KJ_ARR && kn_dom_slot(d, si)->multi != 0 && v->items->len <= 64) {
+                    for (k in 0..v->items->len) { let e = v->items->p[k] as *KnJ; if (e->t == KJ_STR && strlen(e->s) <= 1024) { kn_vals_add(dl->vals, name, e->s); } else { ok = false; } }
+                } else { ok = false; kn_set_error("a slot value has the wrong type or is too large"); break; }
+            }
+        }
+    }
+    kn_json_free(j);
+    if (!ok) { kn_dialog_free(dl); return null; }
+    return dl;
+}
+
+// ------------------------------------------------------------------ evaluation
+/// ni intents: tp/fp/fn per intent (an out-of-scope answer below the threshold counts for the out_of_scope intent); probs/gold: the held-out probability vectors and gold intents, for calibration
+struct KnEval { n: int, intent_ok: int, gold_slots: int, pred_slots: int, slot_ok: int, ni: int, tp: *int, fp: *int, fn_: *int, probs: *KnVec, gold: *KnVec }
+fn kn_clean_eq(a: *u8, b: *u8) -> bool { let x = kn_trim_punct(a); let y = kn_trim_punct(b); let r = kn_eqi(x, y); kn_free(x); kn_free(y); return r; }
+/// k-fold cross validation over the hand-written examples: every k-th example of each intent is held out in turn.
+/// A slot counts as right when its name and the words it covers equal the annotation (precision = slot_ok / pred_slots, recall = slot_ok / gold_slots).
+fn kn_eval(d: *KnDomain, folds: int, o: *KnTrainOpts) -> *KnEval {
+    let r = kn_alloc(sizeof(KnEval)) as *KnEval;
+    r->ni = d->intents->len; r->tp = kn_alloc((r->ni + 1) * 8) as *int; r->fp = kn_alloc((r->ni + 1) * 8) as *int; r->fn_ = kn_alloc((r->ni + 1) * 8) as *int; r->probs = kn_vec_new(); r->gold = kn_vec_new();
+    let oos = kn_intent_index(d, "out_of_scope");
+    for (fold in 0..folds) {
+        for (ii in 0..d->intents->len) { let it = kn_dom_intent(d, ii); for (e in 0..it->ex->len) { kn_dom_example(it, e)->skip = (e % folds == fold) ? 1 : 0; } }
+        // an intent whose examples are all held out would vanish from the model: keep at least one
+        for (ii in 0..d->intents->len) { let it = kn_dom_intent(d, ii); var kept = 0; for (e in 0..it->ex->len) { if (kn_dom_example(it, e)->skip == 0) { kept++; } } if (kept == 0 && it->ex->len > 0) { kn_dom_example(it, 0)->skip = 0; } }
+        let nlu = kn_nlu_train(d, o);
+        for (ii in 0..d->intents->len) {
+            let it = kn_dom_intent(d, ii);
+            for (e in 0..it->ex->len) {
+                let ex = kn_dom_example(it, e);
+                if (ex->skip == 0 || e % folds != fold) { continue; }
+                let f = kn_nlu_parse(nlu, ex->text);
+                { // the raw probabilities, for calibration; and the counts per intent
+                    let tt = kn_tokenize_lang(ex->text, kn_detect_lang(ex->text)); let al = kn_extract_all(tt, d->gaz); let rs = kn_resolve(tt, al);
+                    let pv = kn_alloc(d->intents->len * 8 + 8) as *float; kn_nlu_intent_scores(nlu, tt, rs, pv);
+                    kn_vec_push(r->probs, pv as int); kn_vec_push(r->gold, ii);
+                    kn_ents_free(al); kn_vec_free(rs); kn_toks_free(tt);
+                    let pred = (f->intent < 0 && oos >= 0) ? oos : f->intent;
+                    if (pred == ii) { r->tp[ii]++; } else { r->fn_[ii]++; if (pred >= 0) { r->fp[pred]++; } }
+                }
+                r->n++; if (f->intent == ii || (f->intent < 0 && kn_eq(it->name, "out_of_scope"))) { r->intent_ok++; } else if (kn_verbose != 0) { println(f"  miss: '{ex->text}' expected {it->name}, got {f->name} ({f->conf})"); }
+                r->gold_slots = r->gold_slots + ex->nsp; r->pred_slots = r->pred_slots + f->slots->len;
+                for (k in 0..ex->nsp) {
+                    let sn = kn_dom_slot(d, ex->sp_slot[k])->name; let gold = kn_dupn(ex->text + ex->sp_lo[k], ex->sp_hi[k] - ex->sp_lo[k]);
+                    for (q in 0..f->slots->len) { let s = kn_frame_slot(f, q); if (kn_eq(s->name, sn) && kn_clean_eq(s->raw, gold)) { r->slot_ok++; break; } }
+                    kn_free(gold);
+                }
+                kn_frame_free(f);
+            }
+        }
+    }
+    for (ii in 0..d->intents->len) { let it = kn_dom_intent(d, ii); for (e in 0..it->ex->len) { kn_dom_example(it, e)->skip = 0; } }
+    return r;
+}

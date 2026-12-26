@@ -1,0 +1,54 @@
+// the eight languages: tokenizing, folding, language detection, entities (numbers, dates, times, money, durations) and the verbalizers.
+// "today" is Sunday 2026-12-13.  The phrases were written from general knowledge of each language: a native speaker's review is welcome.
+import "common.kc";
+
+fn has(text: *u8, kind: int, want: *u8) -> bool { let v = t_ent(text, kind); let ok = v != null && kn_eq(v, want); return ok; }
+fn main() -> int {
+    kn_set_today(2026, 12, 13); kn_set_lang(KL_EN);
+    // folding and detection
+    t_streq("fold Latin", kn_fold("Mañana ÜBER Straße École"), "manana uber strasse ecole"); t_streq("fold Cyrillic", kn_fold("Ёлка ПРИВЕТ"), "елка привет");
+    t_streq("fold Devanagari", kn_fold("पाँच"), "पांच"); t_streq("fold fullwidth", kn_fold("ＡＢＣ１２３"), "abc123"); t_streq("digits of other scripts", kn_fold("٣ ५ ３"), "3 5 3");
+    t_check("detect", kn_detect_lang("book a flight") == KL_EN && kn_detect_lang("quiero reservar un vuelo mañana") == KL_ES && kn_detect_lang("ich möchte einen Flug buchen") == KL_DE && kn_detect_lang("मुझे कल दिल्ली जाना है") == KL_HI && kn_detect_lang("我想订机票") == KL_ZH && kn_detect_lang("明日東京へ行きたいです") == KL_JA && kn_detect_lang("أريد حجز رحلة") == KL_AR && kn_detect_lang("я хочу билет") == KL_RU);
+    let t = kn_tokenize("我想订明天下午五点半的机票，三天后。"); t_check("Chinese words are segmented by the lexicon", t->n >= 8 && kn_eq(kn_tok(t, 3), "明天") && kn_eq(kn_tok(t, 4), "下午"));
+    let t2 = kn_tokenize("トウキョウ駅でドルを"); t_check("Katakana runs are one token", kn_eq(kn_tok(t2, 0), "トウキョウ"));
+    // Spanish
+    t_streq("es date", t_ent("mañana a las cinco de la tarde", KN_E_DATE), "2026-12-14"); t_streq("es time", t_ent("mañana a las cinco de la tarde", KN_E_TIME), "17:00");
+    t_streq("es 5 de marzo de 2027", t_ent("el 5 de marzo de 2027", KN_E_DATE), "2027-03-05"); t_streq("es y media", t_ent("a las cinco y media", KN_E_TIME), "17:30");
+    t_streq("es menos cuarto", t_ent("a las seis menos cuarto de la mañana", KN_E_TIME), "05:45"); t_streq("es hace", t_ent("hace dos semanas", KN_E_DATE), "2026-11-29");
+    t_streq("es number", t_ent("treinta y cinco por ciento", KN_E_PERCENT), "35%"); t_streq("es pasado mañana", t_ent("pasado mañana", KN_E_DATE), "2026-12-15");
+    // German
+    t_streq("de time", t_ent("morgen um 17:30 Uhr", KN_E_TIME), "17:30"); t_streq("de date", t_ent("am 5. März 2027", KN_E_DATE), "2027-03-05");
+    t_streq("de halb sechs", t_ent("um halb sechs", KN_E_TIME), "17:30"); t_streq("de viertel nach", t_ent("viertel nach fünf", KN_E_TIME), "17:15");
+    t_streq("de compound number", t_ent("einundzwanzig Euro", KN_E_MONEY), "21 EUR"); t_streq("de in 3 Tagen", t_ent("in drei Tagen", KN_E_DATE), "2026-12-16");
+    t_streq("de übermorgen", t_ent("übermorgen", KN_E_DATE), "2026-12-15");
+    // Russian
+    t_streq("ru time", t_ent("в 5 часов вечера", KN_E_TIME), "17:00"); t_streq("ru date", t_ent("5 марта 2027", KN_E_DATE), "2027-03-05"); t_streq("ru через", t_ent("через 3 дня", KN_E_DATE), "2026-12-16");
+    t_streq("ru без пятнадцати", t_ent("без пятнадцати шесть", KN_E_TIME), "17:45"); t_streq("ru ночи", t_ent("в 2 часа ночи", KN_E_TIME), "02:00"); t_streq("ru money", t_ent("двадцать пять рублей", KN_E_MONEY), "25 RUB");
+    // Hindi
+    t_streq("hi saadhe", t_ent("साढ़े पाँच बजे", KN_E_TIME), "17:30"); t_streq("hi paune", t_ent("पौने सात बजे", KN_E_TIME), "18:45"); t_streq("hi baad", t_ent("3 दिन बाद", KN_E_DATE), "2026-12-16");
+    t_streq("hi number words", t_ent("पच्चीस रुपये", KN_E_MONEY), "25 INR"); t_streq("hi devanagari digits", t_ent("₹१,२००", KN_E_MONEY), "1200 INR"); t_streq("hi weekday", t_ent("अगले शुक्रवार", KN_E_DATE), "2026-12-18");
+    // Arabic
+    t_streq("ar time", t_ent("الساعة الخامسة والنصف", KN_E_TIME), "17:30"); t_streq("ar after", t_ent("بعد ثلاثة أيام", KN_E_DATE), "2026-12-16"); t_streq("ar tomorrow", t_ent("غدا", KN_E_DATE), "2026-12-14");
+    t_streq("ar compound number", t_ent("خمسة وعشرون دولار", KN_E_MONEY), "25 USD"); t_streq("ar dual", t_ent("قبل أسبوعين", KN_E_DATE), "2026-11-29"); t_streq("ar day after tomorrow", t_ent("بعد غد", KN_E_DATE), "2026-12-15");
+    // Chinese
+    t_streq("zh date", t_ent("明天下午五点半", KN_E_DATE), "2026-12-14"); t_streq("zh time", t_ent("明天下午五点半", KN_E_TIME), "17:30"); t_streq("zh 3 days later", t_ent("三天后", KN_E_DATE), "2026-12-16");
+    t_streq("zh numerals", t_ent("一万二千元", KN_E_MONEY), "12000 CNY"); t_streq("zh full date", t_ent("2026年12月13日", KN_E_DATE), "2026-12-13"); t_streq("zh next friday", t_ent("下周五", KN_E_DATE), "2026-12-18");
+    t_streq("zh quarter", t_ent("三点一刻", KN_E_TIME), "15:15"); t_streq("zh percent", t_ent("百分之十五", KN_E_PERCENT), "15%");
+    // Japanese
+    t_streq("ja time", t_ent("明日の午後5時", KN_E_TIME), "17:00"); t_streq("ja next friday", t_ent("来週の金曜日", KN_E_DATE), "2026-12-18"); t_streq("ja duration", t_ent("2時間半", KN_E_DURATION), "PT2H30M");
+    t_streq("ja date", t_ent("3月5日", KN_E_DATE), "2027-03-05"); t_streq("ja money", t_ent("1000円", KN_E_MONEY), "1000 JPY");
+    // verbalizers
+    kn_set_lang(KL_ES); t_streq("es say date", kn_say_date("2027-03-05", 1), "viernes, 5 de marzo de 2027"); t_streq("es words", kn_num_to_words(25), "veinticinco");
+    kn_set_lang(KL_DE); t_streq("de say date", kn_say_date("2027-03-05", 1), "Freitag, 5. März 2027"); t_streq("de words", kn_num_to_words(105), "einhundertfünf"); t_streq("de money", kn_say_money("1200 EUR"), "1.200 €");
+    kn_set_lang(KL_RU); t_streq("ru say date", kn_say_date("2027-03-05", 1), "пятница, 5 марта 2027 г."); t_streq("ru plural", kn_say_duration("PT5H"), "5 часов"); t_streq("ru plural 2", kn_say_duration("PT2H"), "2 часа");
+    kn_set_lang(KL_ZH); t_streq("zh say date", kn_say_date("2027-03-05", 1), "2027年3月5日 星期五"); t_streq("zh say time", kn_say_time("17:30", 0), "下午5点30分"); t_streq("zh words", kn_num_to_words(2026), "二千零二十六");
+    kn_set_lang(KL_JA); t_streq("ja say date", kn_say_date("2027-03-05", 1), "2027年3月5日(金)"); t_streq("ja words", kn_num_to_words(105), "百五");
+    kn_set_lang(KL_HI); t_streq("hi say time", kn_say_time("17:30", 0), "शाम 5:30 बजे"); t_streq("hi grouping", kn_with_commas(1234567), "12,34,567");
+    kn_set_lang(KL_AR); t_streq("ar dual", kn_say_duration("PT2H"), "ساعتان");
+    kn_set_lang(KL_EN); t_streq("en unchanged", kn_say_date("2027-03-05", 1), "Friday, March 5th, 2027");
+    // dialogue words
+    t_check("affirm in each language", kn_is_affirm("sí, claro") && kn_is_affirm("ja, genau") && kn_is_affirm("да, конечно") && kn_is_affirm("हाँ ठीक है") && kn_is_affirm("好的") && kn_is_affirm("はい") && kn_is_affirm("نعم"));
+    t_check("deny in each language", kn_is_deny("no, nunca") && kn_is_deny("nein") && kn_is_deny("нет") && kn_is_deny("नहीं") && kn_is_deny("不要") && kn_is_deny("いいえ") && kn_is_deny("لا"));
+    t_check("reset in each language", kn_is_reset("empezar de nuevo") && kn_is_reset("von vorne") && kn_is_reset("начать сначала") && kn_is_reset("算了") && kn_is_reset("最初から"));
+    return t_done();
+}

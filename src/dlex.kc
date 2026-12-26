@@ -1,0 +1,93 @@
+// dlex.kc -- yes / no / start over in every language, recognised by words (no training data needed).
+// Latin, Cyrillic, Devanagari and Arabic text is matched word by word; Chinese and Japanese text is matched by what it starts with.
+// Author: Divyanshu Sinha (MIT License)
+import "tok.kc";
+
+fn kn_dlg_tokens(l: int, kind: int) -> *u8 {        // kind 0 = affirm, 1 = deny
+    if (kind == 0) {
+        switch (l) {
+            case 0: return "yes yeah yep yup sure ok okay correct right confirm confirmed proceed absolutely definitely haan ha theek thik";
+            case 1: return "sí si claro vale ok okay correcto exacto confirmo confirmado adelante perfecto dale";
+            case 2: return "ja jawohl klar ok okay richtig genau bestätigt einverstanden gerne";
+            case 3: return "हाँ हां जी ठीक सही पक्का जरूर ज़रूर ओके";
+            case 6: return "نعم ايوه أيوه اكيد أكيد تمام موافق صحيح طيب حسنا حسنًا";
+            case 7: return "да ага конечно хорошо ладно верно точно подтверждаю давайте ок";
+            case 4: return "是 是的 好 好的 对 对的 對 可以 确认 確認 行 没问题 沒問題 嗯";
+            case 5: return "はい ええ そう そうです オーケー ok お願いします 大丈夫 いいです よろしく";
+        }
+    } else {
+        switch (l) {
+            case 0: return "no nope nah not never stop wrong incorrect nahi nahin dont don't abort";
+            case 1: return "no nunca incorrecto equivocado detente para";
+            case 2: return "nein nicht nie falsch stopp";
+            case 3: return "नहीं नही ना मत गलत";
+            case 6: return "لا خطأ ليس مش غير";
+            case 7: return "нет не неверно неправильно стоп";
+            case 4: return "不 不是 不要 不对 不行 别 否 没";
+            case 5: return "いいえ いえ 違います ちがいます だめ ダメ いや やめて";
+        }
+    }
+    return "";
+}
+fn kn_dlg_phrases(l: int, kind: int) -> *u8 {        // kind 0 = affirm, 1 = deny, 2 = reset; '|' separated
+    if (kind == 0) {
+        switch (l) { case 0: return "go ahead|do it|sounds good|that's right|thats right"; case 1: return "de acuerdo|hazlo|sigue"; case 2: return "in ordnung|mach das|das stimmt"; case 3: return "ठीक है|कर दो"; case 7: return "всё верно|все верно|так точно"; }
+        return "";
+    }
+    if (kind == 1) { return ""; }
+    switch (l) {
+        case 0: return "start over|start again|never mind|nevermind|forget it|cancel that|scrap that|clear everything";
+        case 1: return "empezar de nuevo|volver a empezar|olvídalo|olvidalo|no importa|cancela eso";
+        case 2: return "von vorne|neu anfangen|vergiss es|egal|abbrechen";
+        case 3: return "फिर से शुरू|रहने दो|छोड़ो|भूल जाओ";
+        case 4: return "重新开始|重来|算了|不用了";
+        case 5: return "最初から|やり直し|やっぱりいい";
+        case 6: return "ابدأ من جديد|من البداية|انسى|لا يهم";
+        case 7: return "начать сначала|сначала|забудь|неважно|отмена";
+    }
+    return "";
+}
+fn kn_fold_list(s: *u8) -> *u8 { let f = kn_fold(s); let r = kn_wrap(" ", f, " "); kn_free(f); return r; }
+/// how many of the (space separated, folded on the fly) words of `list` occur among the tokens of the text; CJK lists match by prefix
+fn kn_dlg_count(text: *u8, lang: int, list: *u8) -> int {
+    if (strlen(list) == 0) { return 0; }
+    let flist = kn_fold_list(list); var n = 0;
+    if (lang == KL_ZH || lang == KL_JA) {
+        let f = kn_fold(text); var a = 0;
+        while (f[a] != 0 && (kn_isspace(f[a]) || f[a] == ',' || f[a] == '.' || f[a] == '!' || f[a] == '?')) { a++; }
+        // the longest listed word that the text starts with
+        let words = kn_split(list, ' ', true);
+        for (w in 0..words->len) { let fw = kn_fold(kn_vec_str(words, w)); if (strlen(fw) > 0 && strncmp(f + a, fw, strlen(fw)) == 0) { n++; } kn_free(fw); }
+        kn_vec_free_deep(words); kn_free(f);
+    } else {
+        let t = kn_tokenize_lang(text, lang);
+        for (i in 0..t->n) { if (t->kind[i] == KN_T_WORD) { let p = kn_wrap(" ", kn_tok(t, i), " "); if (strstr(flist, p) >= 0) { n++; } kn_free(p); } }
+        kn_toks_free(t);
+    }
+    kn_free(flist); return n;
+}
+fn kn_dlg_phrase_hit(text: *u8, list: *u8) -> bool {
+    if (strlen(list) == 0) { return false; }
+    let f = kn_fold(text); let items = kn_split(list, '|', true); var hit = false;
+    for (i in 0..items->len) { let p = kn_fold(kn_vec_str(items, i)); if (strlen(p) > 0 && kn_contains(f, p)) { hit = true; } kn_free(p); }
+    kn_vec_free_deep(items); kn_free(f); return hit;
+}
+/// the language of the text and English (words like "ok" are understood everywhere)
+fn kn_dlg_count_all(text: *u8, kind: int) -> int {
+    let l = kn_detect_lang(text); var n = kn_dlg_count(text, l, kn_dlg_tokens(l, kind));
+    if (l != KL_EN) { n = n + kn_dlg_count(text, KL_EN, kn_dlg_tokens(KL_EN, kind)); }
+    if (kn_dlg_phrase_hit(text, kn_dlg_phrases(l, kind))) { n++; }
+    if (l != KL_EN && kn_dlg_phrase_hit(text, kn_dlg_phrases(KL_EN, kind))) { n++; }
+    return n;
+}
+fn kn_is_affirm(text: *u8) -> bool {
+    let n = kn_dlg_count_all(text, 0);
+    // English "please" alone is not yes (it is not in the list; "yes please" counts through "yes")
+    return n >= 1;
+}
+fn kn_is_deny(text: *u8) -> bool { return kn_dlg_count_all(text, 1) > 0; }
+fn kn_is_reset(text: *u8) -> bool {
+    let l = kn_detect_lang(text);
+    let f = kn_fold(text); var r = kn_dlg_phrase_hit(text, kn_dlg_phrases(l, 2)) || (l != KL_EN && kn_dlg_phrase_hit(text, kn_dlg_phrases(KL_EN, 2))) || kn_eq(f, "reset");
+    kn_free(f); return r;
+}

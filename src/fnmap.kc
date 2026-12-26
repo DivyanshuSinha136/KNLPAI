@@ -1,0 +1,148 @@
+// fnmap.kc -- function mapping: an intent calls a KingCobra function whose arguments are slots.
+//
+//   fn book(a: *KnArgs) -> *u8 {                         // a handler: slots in, a result string out (null = failure, say why with kn_set_error)
+//       let days = kn_args_days(a, "date", 0);           // typed access: ints, floats, dates, times, durations, money, lists
+//       kn_args_out(a, "ref", "AB12CD");                 // extra values for the reply template: {ref}
+//       return kn_dup("confirmed");                      // becomes {result}
+//   }
+//   kn_ai_register(ai, "book_flight", &book);            // the name is the `function` block of the domain file
+//
+// The domain says which slots feed which arguments (`args: from, to, passengers = 1, origin <- from`), so the dialogue manager
+// asks for a missing argument before it calls, and kn_call_json gives the same call as {"function":..,"arguments":{..}} for outside use.
+// Author: Divyanshu Sinha (MIT License)
+import "nlg.kc";
+
+struct KnArgs { dom: *KnDomain, names: *KnVec, vals: *KnVec, outn: *KnVec, outv: *KnVec, fname: *u8, own: *KnVec }
+
+fn kn_args_new(d: *KnDomain, fname: *u8) -> *KnArgs {
+    let a = kn_alloc(sizeof(KnArgs)) as *KnArgs; a->dom = d; a->fname = fname;
+    a->names = kn_vec_new(); a->vals = kn_vec_new(); a->outn = kn_vec_new(); a->outv = kn_vec_new(); a->own = kn_vec_new();
+    return a;
+}
+fn kn_args_free(a: *KnArgs) { if (a == null) { return; } kn_vec_free(a->names); kn_vec_free(a->vals); kn_vec_free_deep(a->outn); kn_vec_free_deep(a->outv); kn_vec_free_deep(a->own); kn_free(a as *u8); }
+/// hand a heap string (from kn_dup, sprintf, kn_cat, ...) to the call: it is released together with the arguments, so a handler can
+/// `return kn_args_keep(a, sprintf("%d seats", n));`.  The library never frees what a handler returns, so literals are fine too.
+fn kn_args_keep(a: *KnArgs, s: *u8) -> *u8 { kn_vec_push(a->own, s as int); return s; }
+fn kn_args_find(a: *KnArgs, name: *u8) -> int { for (i in 0..a->names->len) { if (kn_eq(kn_vec_str(a->names, i), name)) { return i; } } return -1; }
+/// the value of an argument as the NLU normalized it ("2026-12-18", "17:30", "400 USD", "Goa"); null when the argument was not given
+fn kn_args_get(a: *KnArgs, name: *u8) -> *u8 { let i = kn_args_find(a, name); if (i < 0) { return null; } return kn_vec_str(a->vals, i); }
+fn kn_args_has(a: *KnArgs, name: *u8) -> bool { return kn_args_find(a, name) >= 0; }
+fn kn_args_int(a: *KnArgs, name: *u8, dflt: int) -> int { let v = kn_args_get(a, name); if (v == null) { return dflt; } return atof(v) as int; }
+fn kn_args_float(a: *KnArgs, name: *u8, dflt: float) -> float { let v = kn_args_get(a, name); if (v == null) { return dflt; } return atof(v); }
+/// a date argument as days since 1970-01-01
+fn kn_args_days(a: *KnArgs, name: *u8, dflt: int) -> int {
+    let v = kn_args_get(a, name);
+    if (v == null || strlen(v) < 10 || v[4] != '-') { return dflt; }
+    return kn_days_from_civil(kn_atoin(v, 4), kn_atoin(v + 5, 2), kn_atoin(v + 8, 2));
+}
+/// a time argument as minutes after midnight
+fn kn_args_minutes(a: *KnArgs, name: *u8, dflt: int) -> int {
+    let v = kn_args_get(a, name);
+    if (v == null || strlen(v) < 5 || v[2] != ':') { return dflt; }
+    return kn_atoin(v, 2) * 60 + kn_atoin(v + 3, 2);
+}
+/// "PT2H30M" -> seconds (a month is 30 days, a year 365)
+fn kn_iso_secs(s: *u8) -> int {
+    if (s[0] != 'P') { return 0; }
+    var total = 0; var num = 0; var inT = false; var i = 1;
+    while (s[i] != 0) {
+        let c = s[i] as int;
+        if (c == 'T') { inT = true; } else if (kn_isdig(c)) { num = num * 10 + (c - '0'); }
+        else {
+            var u = 0;
+            if (c == 'Y') { u = 31536000; } else if (c == 'M' && !inT) { u = 2592000; } else if (c == 'W') { u = 604800; } else if (c == 'D') { u = 86400; }
+            else if (c == 'H') { u = 3600; } else if (c == 'M') { u = 60; } else if (c == 'S') { u = 1; }
+            total = total + num * u; num = 0;
+        }
+        i++;
+    }
+    return total;
+}
+fn kn_args_seconds(a: *KnArgs, name: *u8, dflt: int) -> int { let v = kn_args_get(a, name); if (v == null) { return dflt; } return kn_iso_secs(v); }
+/// a money argument: the amount; *code receives "USD", "INR", ... (the string is static)
+fn kn_args_money(a: *KnArgs, name: *u8, code: **u8) -> float {
+    let v = kn_args_get(a, name); if (v == null) { return 0.0; }
+    let sp = kn_index(v, ' ');
+    if (code != null) { *code = sp >= 0 ? v + sp + 1 : ""; }
+    return atof(v);
+}
+/// every value of a multi slot argument
+fn kn_args_list(a: *KnArgs, name: *u8) -> *KnVec { let v = kn_args_get(a, name); if (v == null) { return kn_vec_new(); } return kn_split(v, 30, true); }
+/// add a value for the reply template ({key})
+fn kn_args_out(a: *KnArgs, key: *u8, value: *u8) { kn_vec_push(a->outn, kn_dup(key) as int); kn_vec_push(a->outv, kn_dup(value) as int); }
+
+// ---- building the arguments of a function from the slot values of a dialogue
+/// the first required argument that is neither in `vals` nor defaulted: its slot index, or -1
+fn kn_func_missing(d: *KnDomain, f: *KnFunc, vals: *KnVals) -> int {
+    for (i in 0..f->argname->len) {
+        if (f->argreq->p[i] == 0) { continue; }
+        if (kn_vals_get(vals, kn_dom_slot(d, f->argslot->p[i])->name) == null) { return f->argslot->p[i]; }
+    }
+    return -1;
+}
+fn kn_func_args(d: *KnDomain, f: *KnFunc, vals: *KnVals) -> *KnArgs {
+    let a = kn_args_new(d, f->name);
+    for (i in 0..f->argname->len) {
+        var v = kn_vals_get(vals, kn_dom_slot(d, f->argslot->p[i])->name);
+        if (v == null) { v = f->argdef->p[i] as *u8; }
+        if (v == null) { continue; }
+        kn_vec_push(a->names, f->argname->p[i]); kn_vec_push(a->vals, v as int);
+    }
+    return a;
+}
+
+// ---- the same call as JSON, for callers that dispatch themselves (tool calling)
+fn kn_json_value(sb: *KnSb, kind: int, v: *u8) {
+    if (kind == KN_E_NUMBER || kind == KN_E_ORDINAL) { kn_sb_s(sb, v); return; }
+    if (kind == KN_E_PERCENT) { let n = kn_dupn(v, strlen(v) - 1); kn_sb_s(sb, n); kn_free(n); return; }
+    if (kind == KN_E_MONEY) {
+        let sp = kn_index(v, ' ');
+        kn_sb_s(sb, "{\"amount\":"); if (sp >= 0) { let n = kn_dupn(v, sp); kn_sb_s(sb, n); kn_free(n); } else { kn_sb_s(sb, v); }
+        kn_sb_s(sb, ",\"currency\":"); kn_json_str(sb, sp >= 0 ? v + sp + 1 : ""); kn_sb_c(sb, '}'); return;
+    }
+    kn_json_str(sb, v);
+}
+/// {"function":"name","arguments":{"from":"Delhi","passengers":2,...},"missing":[..]} for a frame.  The function is the one bound to the
+/// frame's intent (the intent's own name when there is none); arguments follow the function's `args:` (the frame's slots when unbound).
+fn kn_call_json(d: *KnDomain, f: *KnFrame) -> *u8 {
+    let sb = kn_sb_new(); let vals = kn_vals_from_frame(f);
+    let fi = f->intent >= 0 ? kn_func_for_intent(d, f->intent) : -1;
+    kn_sb_s(sb, "{\"function\":");
+    if (f->intent < 0) { kn_sb_s(sb, "null,\"arguments\":{}}"); return kn_sb_take(sb); }
+    kn_json_str(sb, fi >= 0 ? kn_dom_func(d, fi)->name : f->name);
+    kn_sb_s(sb, ",\"arguments\":{");
+    var first = true;
+    if (fi >= 0) {
+        let fn_ = kn_dom_func(d, fi);
+        for (i in 0..fn_->argname->len) {
+            let sl = kn_dom_slot(d, fn_->argslot->p[i]);
+            var v = kn_vals_get(vals, sl->name); if (v == null) { v = fn_->argdef->p[i] as *u8; }
+            if (v == null) { continue; }
+            if (!first) { kn_sb_c(sb, ','); } first = false;
+            kn_json_str(sb, kn_vec_str(fn_->argname, i)); kn_sb_c(sb, ':');
+            if (kn_index(v, 30) >= 0) {
+                let parts = kn_split(v, 30, true); kn_sb_c(sb, '[');
+                for (k in 0..parts->len) { if (k > 0) { kn_sb_c(sb, ','); } kn_json_value(sb, sl->kind, kn_vec_str(parts, k)); }
+                kn_sb_c(sb, ']');
+            } else { kn_json_value(sb, sl->kind, v); }
+        }
+    } else {
+        for (i in 0..f->slots->len) {
+            let s = kn_frame_slot(f, i);
+            if (!first) { kn_sb_c(sb, ','); } first = false;
+            kn_json_str(sb, s->name); kn_sb_c(sb, ':'); kn_json_value(sb, s->kind, s->value);
+        }
+    }
+    kn_sb_s(sb, "},\"missing\":[");
+    var mfirst = true;
+    if (fi >= 0) {
+        let fn_ = kn_dom_func(d, fi);
+        for (i in 0..fn_->argname->len) {
+            if (fn_->argreq->p[i] == 0) { continue; }
+            if (kn_vals_get(vals, kn_dom_slot(d, fn_->argslot->p[i])->name) == null) { if (!mfirst) { kn_sb_c(sb, ','); } mfirst = false; kn_json_str(sb, kn_vec_str(fn_->argname, i)); }
+        }
+    } else { for (i in 0..f->missing->len) { if (i > 0) { kn_sb_c(sb, ','); } kn_json_str(sb, kn_vec_str(f->missing, i)); } }
+    kn_sb_s(sb, "]}");
+    kn_vals_free(vals);
+    return kn_sb_take(sb);
+}

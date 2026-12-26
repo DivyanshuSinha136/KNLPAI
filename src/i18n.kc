@@ -1,0 +1,342 @@
+// i18n.kc -- the verbalizers in every language: dates, times, durations, money, numbers, ordinals, plural forms, lists and case.
+// They dispatch on the current language (kn_set_lang); English is the reference and lives in cal.kc.
+// Hindi and Arabic say numbers in digits.   Author: Divyanshu Sinha (MIT License)
+import "cal.kc";
+
+/// the idx-th field (0-based) of a list separated by `sep`, as a new string ("" when absent)
+fn kn_nth(s: *u8, sep: int, idx: int) -> *u8 {
+    var k = 0; var start = 0; let n = strlen(s);
+    for (i in 0..n + 1) {
+        if (i == n || s[i] == sep) { if (k == idx) { return kn_dupn(s + start, i - start); } k++; start = i + 1; }
+    }
+    return kn_dup("");
+}
+fn kn_count_fields(s: *u8, sep: int) -> int { var k = 1; for (i in 0..strlen(s)) { if (s[i] == sep) { k++; } } return k; }
+
+fn kn_tbl_months(l: int) -> *u8 {
+    switch (l) {
+        case 1: return "enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre";
+        case 2: return "Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember";
+        case 3: return "जनवरी|फ़रवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|अक्टूबर|नवंबर|दिसंबर";
+        case 6: return "يناير|فبراير|مارس|أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر";
+        case 7: return "января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря";
+    }
+    return "January|February|March|April|May|June|July|August|September|October|November|December";
+}
+fn kn_tbl_wdays(l: int) -> *u8 {
+    switch (l) {
+        case 1: return "lunes|martes|miércoles|jueves|viernes|sábado|domingo";
+        case 2: return "Montag|Dienstag|Mittwoch|Donnerstag|Freitag|Samstag|Sonntag";
+        case 3: return "सोमवार|मंगलवार|बुधवार|गुरुवार|शुक्रवार|शनिवार|रविवार";
+        case 4: return "星期一|星期二|星期三|星期四|星期五|星期六|星期日";
+        case 5: return "月曜日|火曜日|水曜日|木曜日|金曜日|土曜日|日曜日";
+        case 6: return "الاثنين|الثلاثاء|الأربعاء|الخميس|الجمعة|السبت|الأحد";
+        case 7: return "понедельник|вторник|среда|четверг|пятница|суббота|воскресенье";
+    }
+    return "Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday";
+}
+
+// ---------------------------------------------------------------- numbers: grouping
+/// 1234567 -> "1,234,567" / "1.234.567" / "1 234 567" / "12,34,567" by language
+fn kn_with_commas(v: int) -> *u8 {
+    let l = kn_cur_lang;
+    if (l == KL_EN || l == KL_ZH || l == KL_JA || l == KL_AR) { return kn_with_commas_en(v); }
+    let sb = kn_sb_new(); var x = v; if (x < 0) { kn_sb_c(sb, '-'); x = 0 - x; }
+    let d = itoa(x); let n = strlen(d);
+    if (l == KL_HI) {                                   // Indian grouping: the last three digits, then pairs
+        for (i in 0..n) { let rem = n - i; if (i > 0 && (rem == 3 || (rem > 3 && (rem - 3) % 2 == 0))) { kn_sb_c(sb, ','); } kn_sb_c(sb, d[i]); }
+    } else {
+        let sep = l == KL_RU ? ' ' : '.';
+        for (i in 0..n) { if (i > 0 && (n - i) % 3 == 0) { kn_sb_c(sb, sep); } kn_sb_c(sb, d[i]); }
+    }
+    free(d);
+    return kn_sb_take(sb);
+}
+
+// ---------------------------------------------------------------- dates
+/// "2027-03-05" in the words of the current language.  style 0 short ("5 de marzo"), 1 with the weekday, 2 weekday and year always, 3 day month year, 4 like 0.
+/// The year is left out when it is this year (styles 0, 1, 4).
+fn kn_say_date(iso: *u8, style: int) -> *u8 {
+    let l = kn_cur_lang;
+    if (l == KL_EN) { return kn_say_date_en(iso, style); }
+    if (strlen(iso) < 10 || iso[4] != '-' || iso[7] != '-') { return kn_dup(iso); }
+    let y = kn_atoin(iso, 4); let m = kn_atoin(iso + 5, 2); let d = kn_atoin(iso + 8, 2);
+    if (!kn_valid_date(y, m, d)) { return kn_dup(iso); }
+    let days = kn_days_from_civil(y, m, d); let wdi = kn_weekday(days);
+    var t: int[3]; kn_civil_from_days(kn_today_days(), &t[0]);
+    let withy = style == 2 || style == 3 || y != t[0]; let withwd = style == 1 || style == 2;
+    let mn = kn_nth(kn_tbl_months(l), '|', m - 1); let wn = kn_nth(kn_tbl_wdays(l), '|', wdi);
+    let sb = kn_sb_new();
+    if (l == KL_ZH) {
+        if (withy) { kn_sb_i(sb, y); kn_sb_s(sb, "年"); } kn_sb_i(sb, m); kn_sb_s(sb, "月"); kn_sb_i(sb, d); kn_sb_s(sb, "日");
+        if (withwd) { kn_sb_c(sb, ' '); kn_sb_s(sb, wn); }
+    } else if (l == KL_JA) {
+        if (withy) { kn_sb_i(sb, y); kn_sb_s(sb, "年"); } kn_sb_i(sb, m); kn_sb_s(sb, "月"); kn_sb_i(sb, d); kn_sb_s(sb, "日");
+        if (withwd) { kn_sb_c(sb, '('); let sh = kn_dupn(wn, 3); kn_sb_s(sb, sh); kn_free(sh); kn_sb_c(sb, ')'); }
+    } else {
+        if (withwd) { kn_sb_s(sb, wn); kn_sb_s(sb, l == KL_AR ? "، " : ", "); }
+        if (l == KL_ES) { kn_sb_i(sb, d); kn_sb_s(sb, " de "); kn_sb_s(sb, mn); if (withy) { kn_sb_s(sb, " de "); kn_sb_i(sb, y); } }
+        else if (l == KL_DE) { kn_sb_i(sb, d); kn_sb_s(sb, ". "); kn_sb_s(sb, mn); if (withy) { kn_sb_c(sb, ' '); kn_sb_i(sb, y); } }
+        else if (l == KL_RU) { kn_sb_i(sb, d); kn_sb_c(sb, ' '); kn_sb_s(sb, mn); if (withy) { kn_sb_c(sb, ' '); kn_sb_i(sb, y); kn_sb_s(sb, " г."); } }
+        else { kn_sb_i(sb, d); kn_sb_c(sb, ' '); kn_sb_s(sb, mn); if (withy) { kn_sb_c(sb, ' '); kn_sb_i(sb, y); } }
+    }
+    kn_free(mn); kn_free(wn);
+    return kn_sb_take(sb);
+}
+
+// ---------------------------------------------------------------- times
+/// "17:30" in the words of the current language; style 1 keeps the 24-hour clock
+fn kn_say_time(hhmm: *u8, style: int) -> *u8 {
+    let l = kn_cur_lang;
+    if (l == KL_EN) { return kn_say_time_en(hhmm, style); }
+    if (strlen(hhmm) < 5 || hhmm[2] != ':') { return kn_dup(hhmm); }
+    let h = kn_atoin(hhmm, 2); let mi = kn_atoin(hhmm + 3, 2);
+    if (style == 1) { return kn_dupn(hhmm, 5); }
+    var h12 = h % 12; if (h12 == 0) { h12 = 12; }
+    let sb = kn_sb_new();
+    if (l == KL_ES) {
+        if (mi == 0 && h == 12) { kn_sb_s(sb, "mediodía"); } else if (mi == 0 && h == 0) { kn_sb_s(sb, "medianoche"); } else { kn_sb_i(sb, h); kn_sb_c(sb, ':'); kn_sb_i2(sb, mi); }
+    } else if (l == KL_DE) { kn_sb_i(sb, h); kn_sb_c(sb, ':'); kn_sb_i2(sb, mi); kn_sb_s(sb, " Uhr"); }
+    else if (l == KL_RU) {
+        if (mi == 0 && h == 12) { kn_sb_s(sb, "полдень"); } else if (mi == 0 && h == 0) { kn_sb_s(sb, "полночь"); } else { kn_sb_i(sb, h); kn_sb_c(sb, ':'); kn_sb_i2(sb, mi); }
+    } else if (l == KL_HI) {
+        let part = h < 4 ? "रात" : (h < 12 ? "सुबह" : (h < 16 ? "दोपहर" : (h < 19 ? "शाम" : "रात")));
+        kn_sb_s(sb, part); kn_sb_c(sb, ' '); kn_sb_i(sb, h12); if (mi != 0) { kn_sb_c(sb, ':'); kn_sb_i2(sb, mi); } kn_sb_s(sb, " बजे");
+    } else if (l == KL_ZH) {
+        let part = h < 6 ? "凌晨" : (h < 12 ? "早上" : (h == 12 ? "中午" : (h < 18 ? "下午" : "晚上")));
+        kn_sb_s(sb, part); kn_sb_i(sb, h12); kn_sb_s(sb, "点"); if (mi != 0) { kn_sb_i(sb, mi); kn_sb_s(sb, "分"); }
+    } else if (l == KL_JA) {
+        if (mi == 0 && h == 12) { kn_sb_s(sb, "正午"); } else { kn_sb_s(sb, h < 12 ? "午前" : "午後"); kn_sb_i(sb, h12); kn_sb_s(sb, "時"); if (mi != 0) { kn_sb_i(sb, mi); kn_sb_s(sb, "分"); } }
+    } else { kn_sb_i(sb, h12); kn_sb_c(sb, ':'); kn_sb_i2(sb, mi); kn_sb_s(sb, h < 12 ? " ص" : " م"); }
+    return kn_sb_take(sb);
+}
+
+// ---------------------------------------------------------------- plural forms
+/// one of the forms "a/b/c" for the count n: two forms -> n == 1 gets the first; three forms follow the Russian rule (1 / 2-4 / 5+), or the Arabic one (1 / 2 / 3-10)
+fn kn_pick_form(forms: *u8, n: int) -> *u8 {
+    let c = kn_count_fields(forms, '/');
+    if (c == 1) { return kn_dup(forms); }
+    if (c == 2) { return kn_nth(forms, '/', n == 1 ? 0 : 1); }
+    let a = n < 0 ? 0 - n : n;
+    if (kn_cur_lang == KL_AR) { return kn_nth(forms, '/', a == 2 ? 1 : (a >= 3 && a <= 10 ? 2 : 0)); }
+    let m10 = a % 10; let m100 = a % 100;
+    if (m10 == 1 && m100 != 11) { return kn_nth(forms, '/', 0); }
+    if (m10 >= 2 && m10 <= 4 && !(m100 >= 12 && m100 <= 14)) { return kn_nth(forms, '/', 1); }
+    return kn_nth(forms, '/', 2);
+}
+fn kn_tbl_units(l: int) -> *u8 {
+    switch (l) {
+        case 1: return "segundo/segundos|minuto/minutos|hora/horas|día/días|semana/semanas|mes/meses|año/años";
+        case 2: return "Sekunde/Sekunden|Minute/Minuten|Stunde/Stunden|Tag/Tage|Woche/Wochen|Monat/Monate|Jahr/Jahre";
+        case 3: return "सेकंड|मिनट|घंटा/घंटे|दिन|सप्ताह|महीना/महीने|साल";
+        case 4: return "秒|分钟|小时|天|周|个月|年";
+        case 5: return "秒|分|時間|日|週間|か月|年";
+        case 6: return "ثانية/ثانيتان/ثوان|دقيقة/دقيقتان/دقائق|ساعة/ساعتان/ساعات|يوم/يومان/أيام|أسبوع/أسبوعان/أسابيع|شهر/شهران/أشهر|سنة/سنتان/سنوات";
+        case 7: return "секунда/секунды/секунд|минута/минуты/минут|час/часа/часов|день/дня/дней|неделя/недели/недель|месяц/месяца/месяцев|год/года/лет";
+    }
+    return "second/seconds|minute/minutes|hour/hours|day/days|week/weeks|month/months|year/years";
+}
+/// "PT2H30M" -> "2 horas 30 minutos"
+fn kn_say_duration(iso: *u8) -> *u8 {
+    let l = kn_cur_lang;
+    if (l == KL_EN) { return kn_say_duration_en(iso); }
+    if (iso[0] != 'P') { return kn_dup(iso); }
+    let sb = kn_sb_new(); var inT = false; var num = 0; var have = false; var first = true; var i = 1;
+    let tbl = kn_tbl_units(l); let tight = l == KL_ZH || l == KL_JA;
+    while (iso[i] != 0) {
+        let c = iso[i] as int;
+        if (c == 'T') { inT = true; }
+        else if (kn_isdig(c)) { num = num * 10 + (c - '0'); have = true; }
+        else if (have) {
+            var u = -1;
+            if (c == 'Y') { u = 6; } else if (c == 'M' && !inT) { u = 5; } else if (c == 'W') { u = 4; } else if (c == 'D') { u = 3; } else if (c == 'H') { u = 2; } else if (c == 'M') { u = 1; } else if (c == 'S') { u = 0; }
+            if (u >= 0) {
+                let forms = kn_nth(tbl, '|', u); let w = kn_pick_form(forms, num);
+                if (!first && !tight) { kn_sb_c(sb, ' '); }
+                if (l == KL_AR && (num == 1 || num == 2)) { kn_sb_s(sb, w); }                 // the Arabic singular and dual carry the count themselves
+                else { kn_sb_i(sb, num); if (!tight) { kn_sb_c(sb, ' '); } kn_sb_s(sb, w); }
+                kn_free(forms); kn_free(w); first = false;
+            }
+            num = 0; have = false;
+        }
+        i++;
+    }
+    return kn_sb_take(sb);
+}
+
+// ---------------------------------------------------------------- money
+fn kn_money_symbol(l: int, code: *u8) -> *u8 {            // the sign or word for a currency code in a language
+    if (kn_eq(code, "USD")) { return l == KL_JA ? "ドル" : (l == KL_ZH ? "美元" : (l == KL_RU ? "$" : "$")); }
+    if (kn_eq(code, "EUR")) { return l == KL_JA ? "ユーロ" : (l == KL_ZH ? "欧元" : "€"); }
+    if (kn_eq(code, "GBP")) { return l == KL_JA ? "ポンド" : (l == KL_ZH ? "英镑" : "£"); }
+    if (kn_eq(code, "INR")) { return l == KL_JA ? "ルピー" : (l == KL_ZH ? "卢比" : (l == KL_AR ? "روبية" : "₹")); }
+    if (kn_eq(code, "JPY")) { return l == KL_JA ? "円" : (l == KL_ZH ? "日元" : "¥"); }
+    if (kn_eq(code, "CNY")) { return l == KL_ZH ? "元" : (l == KL_JA ? "元" : "¥"); }
+    if (kn_eq(code, "RUB")) { return "₽"; }
+    if (kn_eq(code, "SAR")) { return l == KL_AR ? "ريال" : "SAR"; }
+    if (kn_eq(code, "AED")) { return l == KL_AR ? "درهم" : "AED"; }
+    return code;
+}
+/// "1200 USD" -> "$1,200" (en, hi), "1.200 $" (es, de), "1 200 $" (ru), "1,200美元" (zh), "1,200ドル" (ja), "1,200 ريال" (ar)
+fn kn_say_money(val: *u8) -> *u8 {
+    let l = kn_cur_lang;
+    if (l == KL_EN) { return kn_say_money_en(val); }
+    let sp = kn_index(val, ' ');
+    if (sp < 0) { return kn_dup(val); }
+    let code = val + sp + 1;
+    var dot = -1; for (i in 0..sp) { if (val[i] == '.') { dot = i; break; } }
+    let sym = kn_money_symbol(l, code);
+    let prefix = (l == KL_HI) || (l == KL_ZH && kn_eq(code, "CNY") == false && false);
+    let suffix_tight = l == KL_ZH || l == KL_JA;
+    let sb = kn_sb_new();
+    if (prefix) { kn_sb_s(sb, sym); }
+    kn_sb_take_s(sb, kn_with_commas(kn_atoin(val, dot < 0 ? sp : dot)));
+    if (dot >= 0) { kn_sb_c(sb, (l == KL_ES || l == KL_DE || l == KL_RU) ? ',' : '.'); let fl = sp - dot - 1; kn_sb_n(sb, val + dot + 1, fl); if (fl == 1) { kn_sb_c(sb, '0'); } }
+    if (!prefix) { if (!suffix_tight) { kn_sb_c(sb, ' '); } kn_sb_s(sb, sym); }
+    return kn_sb_take(sb);
+}
+
+// ---------------------------------------------------------------- number words
+fn kn_w(tbl: *u8, i: int) -> *u8 { return kn_nth(tbl, ' ', i); }
+fn kn_put_w(sb: *KnSb, tbl: *u8, i: int) { let w = kn_w(tbl, i); kn_sb_s(sb, w); kn_free(w); }
+
+fn kn_words_es(sb: *KnSb, n: int) {
+    if (n < 30) { kn_put_w(sb, "cero uno dos tres cuatro cinco seis siete ocho nueve diez once doce trece catorce quince dieciséis diecisiete dieciocho diecinueve veinte veintiuno veintidós veintitrés veinticuatro veinticinco veintiséis veintisiete veintiocho veintinueve", n); return; }
+    if (n < 100) { kn_put_w(sb, "x x x treinta cuarenta cincuenta sesenta setenta ochenta noventa", n / 10); if (n % 10 != 0) { kn_sb_s(sb, " y "); kn_words_es(sb, n % 10); } return; }
+    if (n < 1000) {
+        if (n == 100) { kn_sb_s(sb, "cien"); return; }
+        kn_put_w(sb, "x ciento doscientos trescientos cuatrocientos quinientos seiscientos setecientos ochocientos novecientos", n / 100);
+        if (n % 100 != 0) { kn_sb_c(sb, ' '); kn_words_es(sb, n % 100); } return;
+    }
+    let th = n / 1000; if (th == 1) { kn_sb_s(sb, "mil"); } else { kn_words_es(sb, th); kn_sb_s(sb, " mil"); }
+    if (n % 1000 != 0) { kn_sb_c(sb, ' '); kn_words_es(sb, n % 1000); }
+}
+fn kn_words_de(sb: *KnSb, n: int) {
+    if (n < 20) { kn_put_w(sb, "null eins zwei drei vier fünf sechs sieben acht neun zehn elf zwölf dreizehn vierzehn fünfzehn sechzehn siebzehn achtzehn neunzehn", n); return; }
+    if (n < 100) {
+        if (n % 10 != 0) { kn_put_w(sb, "x ein zwei drei vier fünf sechs sieben acht neun", n % 10); kn_sb_s(sb, "und"); }
+        kn_put_w(sb, "x x zwanzig dreißig vierzig fünfzig sechzig siebzig achtzig neunzig", n / 10); return;
+    }
+    if (n < 1000) { if (n / 100 == 1) { kn_sb_s(sb, "einhundert"); } else { kn_words_de(sb, n / 100); kn_sb_s(sb, "hundert"); } if (n % 100 != 0) { kn_words_de(sb, n % 100); } return; }
+    let th = n / 1000; if (th == 1) { kn_sb_s(sb, "eintausend"); } else { kn_words_de(sb, th); kn_sb_s(sb, "tausend"); }
+    if (n % 1000 != 0) { kn_words_de(sb, n % 1000); }
+}
+fn kn_words_ru(sb: *KnSb, n: int, fem: bool) {
+    if (n < 20) {
+        if (n == 1 && fem) { kn_sb_s(sb, "одна"); return; } if (n == 2 && fem) { kn_sb_s(sb, "две"); return; }
+        kn_put_w(sb, "ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать", n); return;
+    }
+    if (n < 100) { kn_put_w(sb, "x x двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто", n / 10); if (n % 10 != 0) { kn_sb_c(sb, ' '); kn_words_ru(sb, n % 10, fem); } return; }
+    if (n < 1000) { kn_put_w(sb, "x сто двести триста четыреста пятьсот шестьсот семьсот восемьсот девятьсот", n / 100); if (n % 100 != 0) { kn_sb_c(sb, ' '); kn_words_ru(sb, n % 100, fem); } return; }
+    let th = n / 1000; kn_words_ru(sb, th, true); kn_sb_c(sb, ' ');
+    let f = kn_pick_form("тысяча/тысячи/тысяч", th); kn_sb_s(sb, f); kn_free(f);
+    if (n % 1000 != 0) { kn_sb_c(sb, ' '); kn_words_ru(sb, n % 1000, fem); }
+}
+/// Chinese and Japanese numerals below 10^8 (ja: 一 is left out before 十 百 千)
+fn kn_words_cjk(sb: *KnSb, n: int, ja: bool) {
+    if (n == 0) { kn_sb_s(sb, "零"); return; }
+    if (n >= 100000000) { kn_words_cjk(sb, n / 100000000, ja); kn_sb_s(sb, ja ? "億" : "亿"); if (n % 100000000 != 0) { if (n % 100000000 < 10000000 && !ja) { kn_sb_s(sb, "零"); } kn_words_cjk(sb, n % 100000000, ja); } return; }
+    if (n >= 10000) { kn_words_cjk(sb, n / 10000, ja); kn_sb_s(sb, "万"); if (n % 10000 != 0) { if (n % 10000 < 1000 && !ja) { kn_sb_s(sb, "零"); } kn_words_cjk(sb, n % 10000, ja); } return; }
+    var started = false; var zero = false;
+    for (pl in 0..4) {
+        let div = pl == 0 ? 1000 : (pl == 1 ? 100 : (pl == 2 ? 10 : 1)); let v = (n / div) % 10;
+        if (v == 0) { if (started) { zero = true; } continue; }
+        if (zero) { if (!ja) { kn_sb_s(sb, "零"); } zero = false; }
+        let omit_one = v == 1 && (div == 10 && !started || (ja && div >= 10));
+        if (!omit_one) { kn_put_w(sb, "零 一 二 三 四 五 六 七 八 九", v); }
+        if (div == 1000) { kn_sb_s(sb, "千"); } else if (div == 100) { kn_sb_s(sb, "百"); } else if (div == 10) { kn_sb_s(sb, "十"); }
+        started = true;
+    }
+}
+/// 123 -> "one hundred twenty-three" / "ciento veintitrés" / "einhundertdreiundzwanzig" / "сто двадцать три" / "一百二十三" / "百二十三"; Hindi and Arabic: digits
+fn kn_num_to_words(v: int) -> *u8 {
+    let l = kn_cur_lang;
+    if (l == KL_EN) { return kn_num_to_words_en(v); }
+    let a = v < 0 ? 0 - v : v;
+    if (a >= 100000000 || l == KL_HI || l == KL_AR || (a >= 1000000 && l != KL_ZH && l != KL_JA)) { return itoa(v); }
+    let sb = kn_sb_new();
+    if (v < 0) { kn_sb_s(sb, l == KL_ES ? "menos " : (l == KL_DE ? "minus " : (l == KL_RU ? "минус " : (l == KL_ZH ? "负" : "マイナス")))); }
+    if (l == KL_ES) { kn_words_es(sb, a); } else if (l == KL_DE) { kn_words_de(sb, a); } else if (l == KL_RU) { kn_words_ru(sb, a, false); } else { kn_words_cjk(sb, a, l == KL_JA); }
+    return kn_sb_take(sb);
+}
+/// 5 -> "5th" / "5º" / "5." / "5-й" / "5वाँ" / "第5" / "5番目"
+fn kn_ordinal(n: int) -> *u8 {
+    let l = kn_cur_lang;
+    if (l == KL_EN) { return kn_ordinal_en(n); }
+    let a = itoa(n); let sb = kn_sb_new();
+    if (l == KL_ZH) { kn_sb_s(sb, "第"); kn_sb_s(sb, a); } else {
+        kn_sb_s(sb, a);
+        if (l == KL_ES) { kn_sb_s(sb, "º"); } else if (l == KL_DE) { kn_sb_c(sb, '.'); } else if (l == KL_RU) { kn_sb_s(sb, "-й"); } else if (l == KL_HI) { kn_sb_s(sb, "वाँ"); } else if (l == KL_JA) { kn_sb_s(sb, "番目"); }
+    }
+    free(a); return kn_sb_take(sb);
+}
+fn kn_ordinal_words(n: int) -> *u8 { if (kn_cur_lang == KL_EN) { return kn_ordinal_words_en(n); } return kn_ordinal(n); }
+/// English pluralizer; other languages do not inflect by rule (use noun=one/many forms)
+fn kn_plural(w: *u8) -> *u8 { if (kn_cur_lang == KL_EN) { return kn_plural_en(w); } return kn_dup(w); }
+
+// ---------------------------------------------------------------- lists
+fn kn_conj_word(l: int, conj: *u8) -> *u8 {
+    let isor = kn_eq(conj, "or");
+    switch (l) { case 1: return isor ? "o" : "y"; case 2: return isor ? "oder" : "und"; case 3: return isor ? "या" : "और"; case 4: return isor ? "或" : "和"; case 5: return isor ? "か" : "と"; case 6: return isor ? "أو" : "و"; case 7: return isor ? "или" : "и"; }
+    return conj;
+}
+/// ["a", "b", "c"] -> "a, b, and c" / "a, b y c" / "A、B和C" / "A、B、C"
+fn kn_join_list(items: *KnVec, conj: *u8) -> *u8 {
+    let l = kn_cur_lang;
+    if (l == KL_EN) { return kn_join_list_en(items, conj); }
+    let sb = kn_sb_new(); let n = items->len; let cw = kn_conj_word(l, conj);
+    for (i in 0..n) {
+        if (i > 0) {
+            if (l == KL_ZH) { kn_sb_s(sb, i == n - 1 ? cw : "、"); }
+            else if (l == KL_JA) { kn_sb_s(sb, (n == 2 && i == 1) ? cw : "、"); }
+            else if (i == n - 1) { kn_sb_c(sb, ' '); kn_sb_s(sb, cw); kn_sb_c(sb, ' '); }
+            else { kn_sb_s(sb, l == KL_AR ? "، " : ", "); }
+        }
+        kn_sb_s(sb, kn_vec_str(items, i));
+    }
+    return kn_sb_take(sb);
+}
+
+// ---------------------------------------------------------------- case (Latin, Cyrillic, Greek)
+fn kn_cp_upper(cp: int) -> int {
+    if (cp >= 'a' && cp <= 'z') { return cp - 32; }
+    if (cp < 128) { return cp; }
+    if ((cp >= 0xE0 && cp <= 0xFE && cp != 0xF7)) { return cp - 32; }
+    if (cp == 0xFF) { return 0x178; }
+    if ((cp >= 0x100 && cp <= 0x137) || (cp >= 0x14A && cp <= 0x177)) { return (cp & 1) == 1 ? cp - 1 : cp; }
+    if (cp >= 0x139 && cp <= 0x148) { return (cp & 1) == 0 ? cp - 1 : cp; }
+    if (cp >= 0x430 && cp <= 0x44F) { return cp - 32; }
+    if (cp >= 0x450 && cp <= 0x45F) { return cp - 80; }
+    if (cp >= 0x3B1 && cp <= 0x3C9 && cp != 0x3C2) { return cp - 32; }
+    return cp;
+}
+fn kn_cp_lower(cp: int) -> int {
+    if (cp >= 'A' && cp <= 'Z') { return cp + 32; }
+    if (cp < 128) { return cp; }
+    if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) { return cp + 32; }
+    if (cp == 0x178) { return 0xFF; }
+    if ((cp >= 0x100 && cp <= 0x137) || (cp >= 0x14A && cp <= 0x177)) { return (cp & 1) == 0 ? cp + 1 : cp; }
+    if (cp >= 0x139 && cp <= 0x148) { return (cp & 1) == 1 ? cp + 1 : cp; }
+    if (cp >= 0x410 && cp <= 0x42F) { return cp + 32; }
+    if (cp >= 0x400 && cp <= 0x40F) { return cp + 80; }
+    if (cp >= 0x391 && cp <= 0x3A9) { return cp + 32; }
+    return cp;
+}
+fn kn_map_case(s: *u8, up: bool, first_only: bool, words: bool) -> *u8 {
+    let sb = kn_sb_new(); var i = 0; var cp = 0; var start = true;
+    while (s[i] != 0) {
+        let l = kn_utf8_next(s, i, &cp); let cls = kn_cp_class(cp);
+        var out = cp;
+        if (up) { if (!first_only || start) { out = kn_cp_upper(cp); } } else { out = kn_cp_lower(cp); }
+        if (up && words && !start) { out = cp; }
+        kn_sb_cp(sb, out);
+        if (first_only && !words) { start = false; }
+        if (words) { start = cls == KC_SPACE || cp == '-'; } 
+        i = i + l;
+    }
+    return kn_sb_take(sb);
+}
+fn kn_upper_u(s: *u8) -> *u8 { return kn_map_case(s, true, false, false); }
+fn kn_lower_u(s: *u8) -> *u8 { return kn_map_case(s, false, false, false); }
+fn kn_capitalize_u(s: *u8) -> *u8 { return kn_map_case(s, true, true, false); }
+fn kn_title_u(s: *u8) -> *u8 { return kn_map_case(s, true, true, true); }
